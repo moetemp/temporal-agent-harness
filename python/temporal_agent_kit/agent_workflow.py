@@ -1954,7 +1954,7 @@ class AgentWorkflowRunner:
     """Workflow-side agent runtime: discovers ``@agent.accepts`` handlers and dispatches.
 
     Construct it inside ``@agent.init`` with the :class:`AgentConfig` and the agent's
-    default approval policy. The runner uses Brook unless a stream is supplied.
+    default approval policy. The runner uses Streams unless a stream is supplied.
 
     Registers the update, query, and signal handlers the ``AgentClient`` protocol requires;
     routes each inbound ``send_agent_message`` envelope to the handler named by its ``type``
@@ -1980,7 +1980,7 @@ class AgentWorkflowRunner:
                 approval_policy_default=ToolApprovalPolicy.allow_inherently_safe(),
             )
 
-        Events go to the client's configured Brook Store by default. Pass
+        Events go to the client's configured Stream Store by default. Pass
         ``stream=WorkflowStream()`` to publish to a workflow-owned log.
 
         ``config`` is the standardized agent input; the runner resolves each universal

@@ -40,9 +40,9 @@ class _WorkflowStreamsBackend(StreamBackend):
 
 def stream_backend(stream: StreamBackend | WorkflowStream | None) -> StreamBackend:
     if stream is None:
-        from temporal_agent_kit.brook_stream import BrookStream
+        from temporal_agent_kit.streams import Streams
 
-        return BrookStream()
+        return Streams()
     if isinstance(stream, StreamBackend):
         return stream
     return _WorkflowStreamsBackend(stream)
@@ -53,7 +53,7 @@ async def activity_publisher(
     location: BrookLocation | None, interval: timedelta
 ) -> AsyncIterator[EventPublisher]:
     if location is not None:
-        from temporal_agent_kit.brook_stream import (
+        from temporal_agent_kit.streams import (
             activity_publisher as brook_publisher,
         )
 
@@ -81,7 +81,7 @@ async def brook_location(client: Client, workflow_id: str) -> BrookLocation | No
             return BrookLocation.model_validate(value)
         if description.status != WorkflowExecutionStatus.RUNNING:
             raise RuntimeError(
-                f"Workflow {workflow_id} ended while opening its Brook stream"
+                f"Workflow {workflow_id} ended while opening its event stream"
             )
         await asyncio.sleep(0.1)
 
@@ -125,7 +125,7 @@ class EventStreamClient:
         location = await brook_location(self.client, self.workflow_id)
         if location is None:
             return _WorkflowStreamsReader(self.client, self.workflow_id)
-        from temporal_agent_kit.brook_stream import BrookReader
+        from temporal_agent_kit.streams import BrookReader
 
         return BrookReader(self.client, self.workflow_id, location)
 

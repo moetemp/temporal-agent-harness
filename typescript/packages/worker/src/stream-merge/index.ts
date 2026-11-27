@@ -227,7 +227,7 @@ export class Gates {
     const e = ev.event;
     if (e.type === "subagent_message_sent") {
       if (typeof e.from_offset !== "number") {
-        throw new Error("Use the Python client to read Brook subagents");
+        throw new Error("Use the Python client to read subagents that use Streams");
       }
       this.opened.add(Gates.key(e.workflow_id, e.subagent_turn));
       return {

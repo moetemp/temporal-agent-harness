@@ -943,7 +943,7 @@ class AgentMessageReply:
     precondition :meth:`AgentClient.send_message` enforces.
 
     ``accepted_offset`` precedes ``turn_started`` so the client cannot skip this turn.
-    Brook uses its last acknowledged append to avoid a Store read during admission.
+    Streams uses the last acknowledged append to avoid a Store read during admission.
     """
 
     turn_number: int

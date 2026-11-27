@@ -17,11 +17,11 @@ with workflow.unsafe.imports_passed_through():
     from temporalio.testing import WorkflowEnvironment
     from temporalio.worker import Replayer, Worker
 
-    _HAS_BROOK = hasattr(temporalio.client, "StreamConfig")
+    _HAS_STREAMS = hasattr(temporalio.client, "StreamConfig")
     pytestmark = pytest.mark.skipif(
-        not _HAS_BROOK, reason="Requires the Brook-enabled Temporal SDK"
+        not _HAS_STREAMS, reason="Requires Temporal SDK support for Streams"
     )
-    if _HAS_BROOK:
+    if _HAS_STREAMS:
         from temporalio.api.streamservice.v1 import AppendRecordsRequest, AppendRecordsResponse
         from temporalio.client import StreamConfig
         from temporalio.nexus.system.stream_service import StreamRef
@@ -43,7 +43,7 @@ with workflow.unsafe.imports_passed_through():
         TextReply,
         ToolApprovalPolicy,
     )
-    from temporal_agent_kit.brook_stream import BROOK_STREAM_MEMO
+    from temporal_agent_kit.streams import BROOK_STREAM_MEMO
     from temporal_agent_kit.stream_context import TurnStreamContext
     from temporal_agent_kit.subagent_activities import SubagentActivities
 
@@ -67,7 +67,7 @@ async def publish_reply(context: TurnStreamContext) -> None:
 
 
 @agent.defn
-class BrookProbe:
+class StreamsProbe:
     @agent.init
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
@@ -92,7 +92,9 @@ class BrookProbe:
     @agent.accepts
     async def delegate(self, message: TextMessage) -> TextReply:
         """Keep child output inside its parent's dispatch bracket."""
-        child = await self._runner.start_subagent("probe", "BrookProbe", workflow.info().task_queue)
+        child = await self._runner.start_subagent(
+            "probe", "StreamsProbe", workflow.info().task_queue
+        )
         try:
             output = await self._runner.run_subagent_turn(child, "echo", message.model_dump())
         finally:
@@ -110,15 +112,15 @@ async def test_publishers_preserve_event_order_and_resume():
     ) as env:
         async with Worker(
             env.client,
-            task_queue=f"brook-publish-{uuid.uuid4()}",
-            workflows=[BrookProbe],
+            task_queue=f"streams-publish-{uuid.uuid4()}",
+            workflows=[StreamsProbe],
             activities=[publish_reply],
         ) as worker:
             async with asyncio.timeout(30):
                 handle = await env.client.start_workflow(
-                    BrookProbe.run,
+                    StreamsProbe.run,
                     AgentConfig(),
-                    id=f"brook-publish-{uuid.uuid4()}",
+                    id=f"streams-publish-{uuid.uuid4()}",
                     task_queue=worker.task_queue,
                 )
                 reply = await handle.execute_update(
@@ -169,7 +171,7 @@ async def test_publishers_preserve_event_order_and_resume():
                 history = await handle.fetch_history()
         with ThreadPoolExecutor() as executor:
             await Replayer(
-                workflows=[BrookProbe],
+                workflows=[StreamsProbe],
                 namespace=env.client.namespace,
                 data_converter=pydantic_data_converter,
                 stream_config=config,
@@ -187,15 +189,15 @@ async def test_client_reads_root_and_child_events(msg_type):
     ) as env:
         async with Worker(
             env.client,
-            task_queue=f"brook-client-{uuid.uuid4()}",
-            workflows=[BrookProbe],
+            task_queue=f"streams-client-{uuid.uuid4()}",
+            workflows=[StreamsProbe],
             activities=[publish_reply, SubagentActivities(env.client).run_subagent_turn],
         ) as worker:
             async with asyncio.timeout(30):
                 handle = await env.client.start_workflow(
-                    BrookProbe.run,
+                    StreamsProbe.run,
                     AgentConfig(),
-                    id=f"brook-client-{uuid.uuid4()}",
+                    id=f"streams-client-{uuid.uuid4()}",
                     task_queue=worker.task_queue,
                 )
                 client = AgentClient(env.client, handle.id)

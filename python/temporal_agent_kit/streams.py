@@ -78,7 +78,7 @@ class _Writer:
                 break
 
 
-class BrookStream(StreamBackend):
+class Streams(StreamBackend):
     """Per-agent streams preserve the existing parent and child merge rules."""
 
     def __init__(self, *, store: str | None = None) -> None:
@@ -94,7 +94,7 @@ class BrookStream(StreamBackend):
             from temporalio.nexus.system.stream_service import StreamIdConflictPolicy
         except ImportError as exc:
             raise ApplicationError(
-                "BrookStream requires the Temporal SDK with Stream Store support",
+                "Streams requires the Temporal SDK with Stream Store support",
                 non_retryable=True,
             ) from exc
 
@@ -174,10 +174,10 @@ def _offset(cursor: int | str) -> bytes | None:
         try:
             offset = bytes.fromhex(cursor.removeprefix("brook:"))
         except ValueError as exc:
-            raise StreamReadError("Invalid Brook resume cursor") from exc
+            raise StreamReadError("Invalid Streams resume cursor") from exc
         if offset and _cursor(offset) == cursor:
             return offset
-    raise StreamReadError("Expected zero or a Brook resume cursor")
+    raise StreamReadError("Expected zero or a Streams resume cursor")
 
 
 class BrookReader:
@@ -216,7 +216,7 @@ class BrookReader:
                     closed = info.status != WorkflowExecutionStatus.RUNNING
             except Exception as exc:
                 raise StreamReadError(
-                    f"Could not read Brook stream {self._stream.ref.id}"
+                    f"Could not read event stream {self._stream.ref.id}"
                 ) from exc
             for record in page.records:
                 offset = record.offset
