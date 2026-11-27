@@ -157,10 +157,12 @@ describe("incremental projections", () => {
     queuedFor(3, "queued for turn 3"),
     entry("turn_started", 0, 2),
     entry("subagent_started", 1, 2, helper),
-    entry("subagent_message_sent", 2, 2, { ...helper, handler: "ask", subagent_turn: 1 }),
+    entry("subagent_message_sent", 2, 2, { ...helper, handler: "ask", dispatch_id: "dispatch" }),
     ...Array.from({ length: 16 }, (_, k) => entry("thought_summary", 3 + k, 2, { delta: { text: `${k} ` } })),
     entry("subagent_stream_unavailable", 12, 2, { ...helper, reason: "stream closed", reason_code: "read_failed" }),
-    entry("subagent_reply_received", 13, 2, { ...helper, outcome: "completed" }),
+    entry("subagent_reply_received", 13, 2, {
+      ...helper, dispatch_id: "dispatch", subagent_turn: 1, outcome: "ok"
+    }),
     entry("turn_end", 14, 2)
   ].map((e) => e.frame);
   /* One agent through Code Mode, structured replies, evaluations, a lost subagent and stacked retries. */

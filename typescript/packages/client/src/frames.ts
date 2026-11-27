@@ -17,12 +17,9 @@ export type AutoApprovalVerdict = Protocol.AutoApprovalVerdict;
 export type CloseReason = Protocol.CloseReason;
 
 export interface AgentEventMetadata extends Omit<Protocol.AgentEvent, "event"> {
-  /** The encoded point to resume from. Pass it back as `resume`. The server's stream backend
-   *  makes it, and it's opaque. On Workflow Streams several subagent frames share one, so it
-   *  is a position, not an identity. Absent from a frame that has no point to give. */
+  /** Only the transport can interpret this point. Child events can share one point. */
   resume?: string;
-  /** The event's own offset, when the server reports one. It's a number in its agent's log,
-   *  or a decimal string on a Stream of temporalio.common, too large for a number to keep exact. */
+  /** Brook offsets use strings because they can exceed JavaScript's exact integer range. */
   event_offset?: number | string;
   /** Present, and true, when the event was already durable as the stream opened. */
   replay?: true;

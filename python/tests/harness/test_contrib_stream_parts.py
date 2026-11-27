@@ -15,27 +15,10 @@ import pytest
 # A released SDK has no Streams API. The tests still collect there and skip, since a module
 # with no test fails its Bazel target.
 try:
-    from temporalio.nexus.system.stream_service import (
-        ActivityEpoch,
-        ActivityProducer,
-        ClientProducer,
-        LocalActivityEpoch,
-        LocalActivityProducer,
-        Producer,
-        ProducerKindClient,
-        ProducerKindLocalActivity,
-        ProducerKindWorkflowActivity,
-        StreamRef,
-        Timestamp,
-        WorkflowTaskEpoch,
-    )
-
+    from temporal_agent_harness.harness import contrib_stream
     from temporal_agent_harness.harness._contrib_stream_parts import (
         MAX_APPEND_RECORDS,
         AppendBuffer,
-        Attempts,
-        ref_from_data,
-        ref_to_data,
     )
 except ImportError:
     pytestmark = pytest.mark.skip(reason="needs the SDK's Streams API")
@@ -123,90 +106,10 @@ async def test_leaving_a_block_raises_the_error_of_its_tail():
             buffer.publish("refused")
 
 
-def _local_activity(task_attempt: int, *, attempt: int = 1, event_id: int = 7) -> Producer:
-    epoch = LocalActivityEpoch(
-        task=WorkflowTaskEpoch(
-            started_event_id=event_id, attempt=task_attempt, started_time=Timestamp(100, 0)
-        ),
-        attempt=attempt,
-    )
-    return Producer(
-        id="la:run1:3",
-        kind=ProducerKindLocalActivity(LocalActivityProducer(run_id="run1", epoch=epoch)),
-    )
-
-
-def _activity(attempt: int, scheduled: int, *, producer_id: str = "act:run1:5:9") -> Producer:
-    epoch = ActivityEpoch(attempt_scheduled_time=Timestamp(scheduled, 0), attempt=attempt)
-    return Producer(
-        id=producer_id,
-        kind=ProducerKindWorkflowActivity(ActivityProducer(run_id="run1", epoch=epoch)),
-    )
-
-
-def test_a_retried_workflow_task_supersedes_the_records_of_the_failed_one():
-    attempts: Attempts[str] = Attempts()
-    assert attempts.see(_local_activity(1), b"\x01", "first") == []
-    assert attempts.see(_local_activity(1), b"\x02", "second") == []
-
-    # The retried Workflow Task runs the same append, as the same Producer with a higher epoch.
-    assert attempts.see(_local_activity(2), b"\x05", "retry") == [
-        (b"\x01", "first"),
-        (b"\x02", "second"),
-    ]
-    assert attempts.see(_local_activity(2), b"\x06", "retry, more") == []
-    # A Local Activity retry in the same Workflow Task is a higher epoch too.
-    assert attempts.see(_local_activity(2, attempt=2), b"\x07", "again") == [
-        (b"\x05", "retry"),
-        (b"\x06", "retry, more"),
-    ]
-
-
-def test_a_retried_activity_supersedes_the_records_of_the_failed_attempt():
-    attempts: Attempts[str] = Attempts()
-    assert attempts.see(_activity(1, 100), b"\x01", "half") == []
-    assert attempts.see(_activity(1, 100, producer_id="act:run1:6:9"), b"\x02", "other") == []
-
-    assert attempts.see(_activity(2, 103), b"\x03", "whole") == [(b"\x01", "half")]
-    # Another Producer id keeps its own Records.
-    assert attempts.see(_activity(2, 104, producer_id="act:run1:6:9"), b"\x04", "x") == [
-        (b"\x02", "other")
-    ]
-
-
-def test_a_client_and_a_lower_epoch_supersede_nothing():
-    attempts: Attempts[str] = Attempts()
-    client = Producer(id="client:1", kind=ProducerKindClient(ClientProducer()))
-    assert attempts.see(client, b"\x01", "a") == []
-    assert attempts.see(client, b"\x02", "b") == []
-    assert attempts.see(None, b"\x03", "c") == []
-
-    assert attempts.see(_activity(2, 103), b"\x04", "retry") == []
-    assert attempts.see(_activity(1, 100), b"\x05", "fenced") == []
-    assert attempts.see(_activity(3, 106), b"\x06", "third") == [(b"\x04", "retry")]
-
-
-def test_a_ref_goes_through_a_plain_dict():
-    ref: StreamRef[Any] = StreamRef(id="wf:run:agent_events", store="redis")
-    data = ref_to_data(ref)
-
-    assert data == {"id": "wf:run:agent_events", "store": "redis"}
-    assert ref_from_data(data) == ref
-    assert ref_from_data({"id": "x"}) == StreamRef(id="x", store=None)
-
-
-def test_a_cursor_is_hex_and_keeps_its_grammar():
-    from temporal_agent_harness.harness import contrib_stream
-
-    # ``str()`` of the offset of the older SDK was its hex, so a cursor that it gave still parses.
-    position = contrib_stream._position("1a1d372cadf00002.s.t1a1d372cadf00000")
-    assert position == contrib_stream._Position(
-        bytes.fromhex("1a1d372cadf00002"), True, bytes.fromhex("1a1d372cadf00000")
-    )
-    assert position.encode() == "1a1d372cadf00002.s.t1a1d372cadf00000"
+def test_store_cursors_are_whole_bytes_in_hex():
     assert contrib_stream.parse_cursor("") is None
-    assert contrib_stream._position("00ff.t").turn_start == b""
-    for bad in ("xyz", "abc", "0001.t0002"):
+    assert contrib_stream.parse_cursor("00ff") == b"\x00\xff"
+    for bad in ("xyz", "abc", "00ff ", "0001.t0002", "01.s"):
         with pytest.raises(contrib_stream.TurnCursorError):
             contrib_stream.parse_cursor(bad)
 

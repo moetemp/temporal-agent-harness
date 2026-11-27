@@ -244,3 +244,36 @@ describe("root-only attribution", () => {
     );
   });
 });
+
+it("links child turns through the matching dispatch and delivery", () => {
+  const parent = "aaaaaa";
+  const child = "aaaaaa-bbbbbb";
+  const sent = (dispatchId, turn) => ({
+    event: "subagent_message_sent",
+    data: {
+      ...accepted(parent, turn).data,
+      type: "subagent_message_sent",
+      subagent_id: child,
+      agent_key: "helper",
+      workflow_id: "wf-child",
+      handler: "ask",
+      dispatch_id: dispatchId,
+      from_offset: 0
+    }
+  });
+  const delivered = (dispatchId, turn) => ({
+    event: "subagent_message_delivered",
+    data: {
+      ...accepted(child, turn).data,
+      type: "subagent_message_delivered",
+      dispatch_id: dispatchId,
+      subagent_turn: turn
+    }
+  });
+  const timeline = buildReplayTimeline(session, [
+    sent("first", 4), sent("second", 5),
+    delivered("first", 1), turnStarted(child, 1),
+    delivered("second", 2), turnStarted(child, 2)
+  ], [{ subagentId: child, workflowId: "wf-child", label: "Helper" }], "Root");
+  assert.deepEqual(timeline.slice(2).map((entry) => entry.parentTurnNumber), [4, 4, 5, 5]);
+});

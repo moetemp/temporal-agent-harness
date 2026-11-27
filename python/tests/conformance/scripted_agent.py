@@ -11,7 +11,7 @@ from typing import Any
 
 from pydantic import BaseModel
 from temporalio import workflow
-from temporalio.contrib.workflow_streams import WorkflowStream
+from temporal_agent_harness.harness.agent_workflow import WorkflowStreams
 from temporalio.workflow import ActivityConfig
 
 from temporal_agent_harness.harness import AgentWorkflowRunner, agent
@@ -120,7 +120,7 @@ class ScriptedAgent:
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=WorkflowStream(),
+            stream_default=WorkflowStreams(),
             approval_policy_default=ToolApprovalPolicy.allow_tools(
                 ["add", "lookup", "echo", "noop", "fail", "ask_client"]
             ),

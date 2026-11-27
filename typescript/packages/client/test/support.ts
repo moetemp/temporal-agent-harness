@@ -31,7 +31,6 @@ export class Frames {
         turn_number: turn,
         message_id: env.message_id ?? null,
         timestamp: ++this.#time,
-        seq: null,
         resume: `${++this.#offset}@c${this.#offset}`,
         ...data
       }

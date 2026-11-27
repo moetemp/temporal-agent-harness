@@ -18,10 +18,9 @@ from temporalio import nexus
 from temporalio.client import (
     Client,
     WorkflowExecutionStatus,
-    WorkflowQueryFailedError,
     WorkflowUpdateStage,
 )
-from temporalio.contrib.workflow_streams import PollInput
+from temporalio.contrib.workflow_streams import PollInput, PollResult
 from temporalio.exceptions import ApplicationError
 from temporalio.service import RPCError, RPCStatusCode
 
@@ -29,13 +28,14 @@ from temporal_agent_harness.harness.agent_client import (
     AgentClient,
     CallbackResultError,
     MidTurnRejectedError,
+    ResumePoint,
     ToolApprovalError,
 )
 from temporal_agent_harness.harness.agent_protocol import (
     TURN_EVENTS_TOPIC,
     AgentConfig,
-    AgentStream,
     AutoApprovalCriteria,
+    ContribStreamLocation,
     PendingApproval,
     PendingCallback,
     PendingTurn,
@@ -47,20 +47,18 @@ from temporal_agent_harness.harness.agent_protocol import (
 # same name but a different (wire-friendly) shape.
 from temporal_agent_harness.nexus_agent_adapter.generated import (
     AcceptedFunction as NexusAcceptedFunction,
+)
+from temporal_agent_harness.nexus_agent_adapter.generated import (
     AcceptedFunctionOutput,
     AcceptedFunctionParameters,
     AgentInterfaceOutput,
     AgentStatusOutput,
-    ApprovalPolicy as NexusApprovalPolicy,
     ApproveToolCallInput,
     ApproveToolCallOutput,
     CloseSessionOutput,
-    PendingApproval as NexusPendingApproval,
     PendingApprovalToolInput,
-    PendingCallback as NexusPendingCallback,
     PendingCallbackOutputSchema,
     PendingCallbackToolInput,
-    PendingTurn as NexusPendingTurn,
     PollMessagesInput,
     PollMessagesOutput,
     ProvideCallbackResultInput,
@@ -70,18 +68,29 @@ from temporal_agent_harness.nexus_agent_adapter.generated import (
     SendMessageOutput,
     StartConfig,
     StreamItem,
+)
+from temporal_agent_harness.nexus_agent_adapter.generated import (
+    AgentService as AgentServiceDefinition,
+)
+from temporal_agent_harness.nexus_agent_adapter.generated import (
+    ApprovalPolicy as NexusApprovalPolicy,
+)
+from temporal_agent_harness.nexus_agent_adapter.generated import (
+    PendingApproval as NexusPendingApproval,
+)
+from temporal_agent_harness.nexus_agent_adapter.generated import (
+    PendingCallback as NexusPendingCallback,
+)
+from temporal_agent_harness.nexus_agent_adapter.generated import (
+    PendingTurn as NexusPendingTurn,
+)
+from temporal_agent_harness.nexus_agent_adapter.generated import (
     SubagentInfo as NexusSubagentInfo,
 )
-from temporal_agent_harness.nexus_agent_adapter.generated import AgentService as AgentServiceDefinition
-
-# WorkflowStream's private poll-update name (not part of its public API), hardcoded since
-# pollMessages must attach to it for any agent without importing that agent's workflow code.
-# Each pollMessages attaches a completion callback to the agent's workflow, and the server caps
-# the callbacks one workflow accumulates (system.maxCallbacksPerWorkflow, 32 by default).
-_WORKFLOW_STREAM_POLL_UPDATE = "__temporal_workflow_stream_poll"
 
 # The harness's close signal (AgentWorkflowRunner registers it on every agent).
 _CLOSE_SIGNAL = "close"
+_WORKFLOW_STREAM_POLL_UPDATE = "__temporal_workflow_stream_poll"
 
 # The ApplicationError type behind sendAgentMessage's BAD_REQUEST when the agent is busy.
 _MID_TURN_REJECTED = "MidTurnRejected"
@@ -131,9 +140,7 @@ def _agent_config(start_config: StartConfig | None) -> AgentConfig:
             close_after_idle=None if idle is None else timedelta(seconds=idle),
         )
     except ValidationError as e:
-        raise HandlerError(
-            f"invalid startConfig: {e}", type=HandlerErrorType.BAD_REQUEST
-        ) from e
+        raise HandlerError(f"invalid startConfig: {e}", type=HandlerErrorType.BAD_REQUEST) from e
 
 
 def _tool_approval_policy(policy: NexusApprovalPolicy) -> ToolApprovalPolicy:
@@ -228,9 +235,7 @@ class AgentServiceHandler:
         self, ctx: StartOperationContext, input: SendAgentMessageInput
     ) -> SendMessageOutput:
         start_config = _agent_config(input.start_config)
-        start_data = (
-            None if input.start_data is None else input.start_data.additional_properties
-        )
+        start_data = None if input.start_data is None else input.start_data.additional_properties
         try:
             # The Nexus request ID is the idempotency key: a retried operation re-issues the
             # same update and gets the original acceptance back rather than a second dispatch.
@@ -257,7 +262,11 @@ class AgentServiceHandler:
             stream_head_offset=reply.accepted_offset,
             # A caller starts its first poll here, so a turn's poll skips the session's earlier
             # turns on either event stream.
-            stream_cursor=reply.accepted_cursor if reply.stream is not None else None,
+            stream_cursor=(
+                ResumePoint("contrib_stream", reply.accepted_cursor or "").encode()
+                if reply.stream.transport == "contrib_stream"
+                else None
+            ),
         )
 
     @sync_operation
@@ -361,112 +370,86 @@ class AgentServiceHandler:
         client: nexus.TemporalNexusClient,
         input: PollMessagesInput,
     ) -> nexus.TemporalOperationResult[PollMessagesOutput]:
-        """Long-polls the agent's turn events after the caller's cursor.
+        from temporal_agent_harness.harness.stream_reader import TurnCursorError
 
-        On Workflow Streams it attaches to WorkflowStream's poll update with a completion
-        callback, so the update's result completes the operation. It returns closed=True
-        synchronously when the target workflow has already completed. On ``ContribStream`` it
-        reads one batch from the Stream and answers synchronously, with an opaque
-        ``next_cursor``.
-        """
         workflow_id = self._workflow_id(input.session_id)
-        place = await self._stream_place(workflow_id, input)
-        if place is not None:
-            return nexus.TemporalOperationResult.sync(
-                await self._poll_stream(workflow_id, place, input)
-            )
+        place = await self._agent_client(input.session_id).get_stream_location()
+        try:
+            point = ResumePoint.decode(input.stream_cursor or "")
+            if point.transport is not None and point.transport != place.transport:
+                raise TurnCursorError("The resume point uses a different stream transport")
+            if place.transport == "contrib_stream":
+                if input.cursor:
+                    raise TurnCursorError("A Brook poll needs a stream cursor")
+                return nexus.TemporalOperationResult.sync(
+                    await self._poll_stream(workflow_id, place, input)
+                )
+            offset = input.cursor
+            if point.transport is not None:
+                if point.cursor and (not point.cursor.isascii() or not point.cursor.isdigit()):
+                    raise TurnCursorError("Invalid Workflow Streams offset")
+                offset = int(point.cursor or 0)
+            if offset < 0:
+                raise TurnCursorError("Invalid Workflow Streams offset")
+        except TurnCursorError as error:
+            raise HandlerError(str(error), type=HandlerErrorType.BAD_REQUEST) from error
+        # A callback keeps an idle poll pending without abandoning an accepted Update.
         try:
             return await client.start_workflow_update(
                 workflow_id,
                 _WORKFLOW_STREAM_POLL_UPDATE,
-                PollInput(from_offset=input.cursor, topics=[TURN_EVENTS_TOPIC]),
+                PollInput(from_offset=offset, topics=[TURN_EVENTS_TOPIC]),
                 wait_for_stage=WorkflowUpdateStage.ACCEPTED,
                 result_type=PollMessagesOutput,
             )
-        except RPCError as e:
-            if not _is_workflow_already_completed(e):
+        except RPCError as error:
+            if not _is_workflow_already_completed(error):
                 raise
+            batch = await self._client.get_workflow_handle(workflow_id).query(
+                _WORKFLOW_STREAM_POLL_UPDATE,
+                PollInput(from_offset=offset, topics=[TURN_EVENTS_TOPIC]),
+                result_type=PollResult,
+            )
             return nexus.TemporalOperationResult.sync(
                 PollMessagesOutput(
-                    items=[], more_ready=False, next_offset=input.cursor, closed=True
+                    items=[
+                        StreamItem(topic=item.topic, data=item.data, offset=item.offset)
+                        for item in batch.items
+                    ],
+                    more_ready=batch.more_ready,
+                    next_offset=batch.next_offset,
+                    closed=not batch.items,
                 )
             )
-
-    async def _stream_place(
-        self, workflow_id: str, input: PollMessagesInput
-    ) -> AgentStream | None:
-        """Where the agent publishes on ``ContribStream``, or ``None``.
-
-        A Workflow Streams caller past its first poll has an offset and no stream cursor, so
-        it costs no query.
-        """
-        if not input.stream_cursor and input.cursor:
-            return None
-        try:
-            status = await AgentClient(self._client, workflow_id).get_status()
-        except RPCError as e:
-            # The Workflow Streams path answers for a workflow that is gone.
-            if e.status == RPCStatusCode.NOT_FOUND:
-                return None
-            return await self._closed_place(workflow_id, input, e)
-        except WorkflowQueryFailedError as e:
-            # A closed workflow whose code has no status query fails it on replay.
-            return await self._closed_place(workflow_id, input, e)
-        return status.stream
-
-    async def _closed_place(
-        self, workflow_id: str, input: PollMessagesInput, error: Exception
-    ) -> AgentStream | None:
-        """The place of an agent whose status query failed, which a closed one can do when no
-        worker runs its code any more. ``error`` is raised for a running one.
-
-        A caller with a stream cursor reads a Stream, and its tail is still there. Any other
-        caller goes to the Workflow Streams path, which answers for a closed workflow.
-        """
-        try:
-            description = await self._client.get_workflow_handle(workflow_id).describe()
-        except RPCError as e:
-            if e.status == RPCStatusCode.NOT_FOUND:
-                return None
-            raise
-        if description.status == WorkflowExecutionStatus.RUNNING:
-            raise error
-        if not input.stream_cursor:
-            return None
-        from temporal_agent_harness.harness import contrib_stream
-
-        info = description.raw_description.workflow_execution_info
-        return contrib_stream.root_place(self._client, workflow_id, info.first_run_id)
 
     async def _poll_stream(
         self,
         workflow_id: str,
-        place: AgentStream,
+        place: ContribStreamLocation,
         input: PollMessagesInput,
         timeout: float = _MAX_STREAM_POLL_SECONDS,
     ) -> PollMessagesOutput:
-        """One batch of the agent's own turn events after ``input.stream_cursor``.
-
-        ``closed`` is set only on a batch with no items, so a caller that stops at ``closed``
-        never drops the last events of an agent that finished. A read that gets no item asks
-        whether the agent still runs, since the end of a run closes nothing on Redis or
-        memory.
-        """
         from temporal_agent_harness.harness import contrib_stream
+        from temporal_agent_harness.harness.stream_reader import TurnCursorError
 
+        try:
+            point = ResumePoint.decode(input.stream_cursor or "")
+            if point.transport not in (None, "contrib_stream") or input.cursor:
+                raise TurnCursorError("A Brook poll needs a stream cursor")
+            await contrib_stream.check_turn_cursor(self._client, place, point.cursor)
+        except (TurnCursorError, contrib_stream.TurnCursorError) as error:
+            raise HandlerError(str(error), type=HandlerErrorType.BAD_REQUEST) from error
         converter = self._client.data_converter.payload_converter
         items: list[StreamItem] = []
-        cursor = input.stream_cursor or ""
         more_ready = False
         ended = False
 
-        def moved(position: str) -> None:
-            # The cursor of a batch with no item is past the records that the batch skipped.
-            nonlocal cursor
-            cursor = position
+        def moved(cursor: str) -> None:
+            nonlocal point
+            point = ResumePoint("contrib_stream", cursor)
 
         events = contrib_stream.read_turn_events(
-            self._client, place, workflow_id=workflow_id, after=cursor, on_cursor=moved
+            self._client, place, workflow_id=workflow_id, after=point.cursor, on_cursor=moved
         )
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
@@ -474,37 +457,34 @@ class AgentServiceHandler:
             async with asyncio.timeout_at(deadline) as window:
                 async for item in events:
                     payload = converter.to_payloads([item.event])[0]
-                    cursor = item.cursor
+                    moved(item.cursor)
                     items.append(
                         StreamItem(
                             topic=TURN_EVENTS_TOPIC,
                             data=base64.b64encode(payload.SerializeToString()).decode("ascii"),
-                            # Workflow Streams only. The cursor of a Stream is ``next_cursor``.
                             offset=0,
                         )
                     )
                     if len(items) >= _STREAM_POLL_BATCH_LIMIT:
                         more_ready = True
                         break
-                    window.reschedule(
-                        min(deadline, loop.time() + _STREAM_POLL_BATCH_GRACE_SECONDS)
-                    )
+                    window.reschedule(min(deadline, loop.time() + _STREAM_POLL_BATCH_GRACE_SECONDS))
                 else:
                     ended = True
         except TimeoutError:
             pass
-        except contrib_stream.TurnCursorError as e:
-            # The cursor is not a position, which is the caller's mistake.
-            raise HandlerError(str(e), type=HandlerErrorType.BAD_REQUEST) from e
+        except contrib_stream.TurnCursorError as error:
+            raise HandlerError(str(error), type=HandlerErrorType.BAD_REQUEST) from error
         finally:
             await events.aclose()
+        # A reader must receive the final batch before it sees the closed flag.
         closed = not items and (ended or not await self._running(workflow_id))
         return PollMessagesOutput(
             items=items,
             more_ready=more_ready,
-            next_offset=input.cursor,
+            next_offset=0,
             closed=closed,
-            next_cursor=cursor,
+            next_cursor=ResumePoint("contrib_stream", point.cursor).encode(),
         )
 
     async def _running(self, workflow_id: str) -> bool:

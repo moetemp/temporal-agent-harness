@@ -49,7 +49,7 @@ export interface MessageAccepted {
   turn_number: number;
   /** `opened` a new turn, `joined` the running one, or `queued` behind it. */
   disposition: 'opened' | 'joined' | 'queued';
-  /** The opaque point captured at acceptance: where to start reading to catch this dispatch. */
+  /** Only the transport can interpret this point. */
   resume: string;
 }
 
@@ -179,8 +179,7 @@ export class HarnessClient {
     }
   }
 
-  /** Attach to the session's event stream after `resume`, an opaque point that a frame gave
-   *  (empty for the beginning). */
+  /** Use a server-provided resume point, or an empty string to read from the beginning. */
   async *attach(
     sessionId: string,
     resume: string,

@@ -159,6 +159,7 @@ describe("ToolApprovalPolicy", () => {
       auto_approval_criteria: null,
       agent_id: null,
       close_after_idle: null,
+      stream: null,
     });
     assert.equal(AgentConfigSchema.parse({ agent_id: "a1b2c3-d4e5f6" }).agent_id, "a1b2c3-d4e5f6");
     assert.equal(AgentConfigSchema.safeParse({ agent_id: "not a valid id!" }).success, false);
@@ -549,7 +550,6 @@ describe("event serialization", () => {
         turn_number: 1,
         message_id: "msg-1",
         timestamp: 1234.5,
-        seq: 7,
         event,
       };
       const restored = defaultPayloadConverter.fromPayload<AgentEvent>(

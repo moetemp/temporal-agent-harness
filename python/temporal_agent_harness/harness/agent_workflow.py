@@ -5,7 +5,7 @@
 #
 # Usage: declare accepted messages as ``@agent.accepts`` handler methods
 # (``async def name(self, msg: InputModel) -> OutputModel``); construct an
-# AgentWorkflowRunner(config, stream=..., approval_policy_default=...) in your
+# AgentWorkflowRunner(config, stream_default=..., approval_policy_default=...) in your
 # @agent.init; the @workflow.run that @agent.defn generates drives the turn loop.
 # The runner discovers the handlers, routes
 # each inbound ``send_agent_message`` envelope to the one its ``type`` names, validates the
@@ -19,16 +19,16 @@ import asyncio
 import contextvars
 import functools
 import inspect
+import logging
 import math
 import textwrap
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 from enum import StrEnum
 from typing import (
-    TYPE_CHECKING,
     Annotated,
     Any,
     Literal,
@@ -45,7 +45,6 @@ from pydantic_core import PydanticSerializationError, to_jsonable_python
 from temporalio import activity, workflow
 from temporalio.common import VersioningBehavior
 from temporalio.contrib.workflow_streams import (
-    TopicHandle,
     WorkflowStream,
     WorkflowStreamClient,
     WorkflowTopicHandle,
@@ -61,7 +60,7 @@ from temporal_agent_harness.harness.agent_protocol import (
     APPROVAL_SHORT_ID_LENGTH,
     AGENT_INTERFACE_QUERY,
     AGENT_STATUS_QUERY,
-    AWAIT_MESSAGE_UPDATE,
+    AGENT_STREAM_MEMO,
     PROVIDE_CALLBACK_RESULT_UPDATE,
     DEFAULT_SUBAGENT_HEARTBEAT_TIMEOUT,
     DEFAULT_SUBAGENT_START_TO_CLOSE_TIMEOUT,
@@ -80,6 +79,7 @@ from temporal_agent_harness.harness.agent_protocol import (
     AgentStatus,
     AgentStream,
     AgentStreamItem,
+    WorkflowStreamsLocation,
     AutoApprovalVerdict,
     AutoApprovalDecision,
     CallbackRequested,
@@ -102,7 +102,7 @@ from temporal_agent_harness.harness.agent_protocol import (
     PendingCallback,
     PendingTurn,
     RunSubagentTurnInput,
-    SubagentDispatch,
+    SubagentMessageDelivered,
     SubagentInfo,
     SubagentMessage,
     SubagentMessageSent,
@@ -124,7 +124,6 @@ from temporal_agent_harness.harness.agent_protocol import (
     ToolEndEvent,
     ToolErrorEvent,
     ToolStartEvent,
-    TextReply,
     TurnEnded,
     TurnStarted,
     AgentMessageReply,
@@ -133,11 +132,13 @@ from temporal_agent_harness.harness.agent_protocol import (
 # TurnStreamContext (the activity-side stream-publishing carrier this runner builds + consumes)
 # lives in its own leaf module so the sandbox-safe activity contracts in agent_protocol can embed
 # it without a circular import back through this module.
-from temporal_agent_harness.harness.stream_context import StreamBackend, TurnStreamContext
+from temporal_agent_harness.harness.stream_context import (
+    EventPublisher,
+    EventSink,
+    StreamBackend,
+    TurnStreamContext,
+)
 from temporal_agent_harness.harness.steering import ClaimedSteering, SteeringMessage
-
-if TYPE_CHECKING:
-    from temporal_agent_harness.harness.contrib_stream import ContribStream
 
 # ParamSpec/return-type vars for the tool decorators. They let each be typed as an
 # identity over the wrapped callable (``Callable[P, Awaitable[R]] -> Callable[P,
@@ -317,17 +318,8 @@ async def _cancel_and_settle(task: asyncio.Future[Any]) -> None:
     except (Exception, asyncio.CancelledError):
         pass
 
-# Harness default publish-flush cadence for activity-side stream publishers (see
-# ``AgentWorkflowRunner.publisher_from_activity``). On Workflow Streams each flush is one
-# Signal into the workflow, and on a ``ContribStream`` one append to the Store, so this is the
-# knob that trades UI snappiness against history or Store volume. It is only the fallback. A
-# caller that has its own configured cadence, such as an SDK plugin threading
-# ``streaming_batch_interval``, passes that instead.
+# Batch activity deltas unless the model integration supplies its own cadence.
 DEFAULT_PUBLISH_BATCH_INTERVAL = timedelta(milliseconds=50)
-
-# How long a closed agent waits for its parent to read a subagent result, as the parent's
-# activity does between its send and its read, also across a retry of that activity.
-_RESULT_CLAIM_GRACE = timedelta(minutes=1)
 
 _InjectedT = TypeVar("_InjectedT")
 
@@ -1205,7 +1197,7 @@ def defn(
         class MyAgent:
             @agent.init
             def __init__(self, config: AgentConfig) -> None:
-                self._runner = AgentWorkflowRunner(config, stream=WorkflowStream(), ...)
+                self._runner = AgentWorkflowRunner(config, stream_default=WorkflowStreams(), ...)
 
             @agent.setup       # optional
             async def setup(self) -> None: ...
@@ -1321,7 +1313,7 @@ class TurnEventPublisher:
 
     def __init__(
         self,
-        events: TopicHandle[AgentEvent] | Any,
+        events: EventPublisher,
         context: TurnStreamContext,
     ) -> None:
         self._events = events
@@ -1354,17 +1346,20 @@ class TurnEventPublisher:
         )
 
 
+class WorkflowStreams:
+    """Use the agent workflow's own event log."""
+
+    def open_sink(self, agent_id: str) -> EventSink:
+        return _WorkflowStreamsSink(agent_id)
+
+
 class _WorkflowStreamsSink:
-    """What the runner publishes through on Workflow Streams, the agent's own ``WorkflowStream``.
+    is_settled = True
 
-    ``ContribSink`` in ``contrib_stream`` is the other one.
-    """
-
-    place: AgentStream | None = None
-
-    def __init__(self, stream: WorkflowStream) -> None:
-        self._stream = stream
-        self._events: WorkflowTopicHandle[AgentEvent] = stream.topic(
+    def __init__(self, agent_id: str) -> None:
+        self.place = WorkflowStreamsLocation(agent_id=agent_id)
+        self._stream = WorkflowStream()
+        self._events: WorkflowTopicHandle[AgentEvent] = self._stream.topic(
             TURN_EVENTS_TOPIC, type=AgentEvent
         )
 
@@ -1380,22 +1375,13 @@ class _WorkflowStreamsSink:
         return str(self.accepted_offset())
 
     def child_place(self, agent_id: str) -> AgentStream:
-        # A place with no Stream keeps the subagent on Workflow Streams, whatever its own
-        # ``stream=`` says, since a client merges a Workflow Streams tree from each agent's log.
-        return AgentStream(ref={})
+        return WorkflowStreamsLocation(agent_id=agent_id)
 
-    def activity_ref(self) -> None:
-        return None
+    async def opened(self) -> None:
+        pass
 
-
-def _contrib_stream() -> Any:
-    """The ``contrib_stream`` module, which only an agent on ``ContribStream()`` imports, so an
-    agent on ``WorkflowStream()`` runs on a released SDK."""
-    # The harness is deterministic library code, so the sandbox can share it.
-    with workflow.unsafe.imports_passed_through():
-        from temporal_agent_harness.harness import contrib_stream
-
-    return contrib_stream
+    async def settled(self) -> None:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -1572,6 +1558,7 @@ class _Admission:
     turn_id: str
     turn_number: int
     message_id: str
+    done: asyncio.Future[MessageResult] | None = None
 
 
 class _WorkflowStatus:
@@ -1601,14 +1588,10 @@ class _WorkflowStatus:
         approval_policy: ToolApprovalPolicy,
         auto_approval_criteria: AutoApprovalCriteria | None = None,
         has_auto_approval_evaluator: bool = False,
-        event_seq: int = 0,
     ) -> None:
         # This agent's own short id — stamped on every event (via current_stream_context for
         # activity publishes, and _pub for in-workflow ones) and surfaced on the status query.
         self._agent_id: str = agent_id
-        # How many events this agent published from workflow code, this run and the runs it
-        # continued. Stamped on each as ``AgentEvent.seq``.
-        self._event_seq: int = event_seq
         self._current_turn: int = 0
         self._current_turn_id: str | None = None
         # How many messages are running inside the open turn. 0 == idle. Incremented in the
@@ -1641,15 +1624,6 @@ class _WorkflowStatus:
     @property
     def current_turn(self) -> int:
         return self._current_turn
-
-    @property
-    def event_seq(self) -> int:
-        return self._event_seq
-
-    def next_event_seq(self) -> int:
-        """Number the next event this agent publishes from workflow code."""
-        self._event_seq += 1
-        return self._event_seq
 
     @property
     def current_stream_context(self) -> TurnStreamContext | None:
@@ -2000,7 +1974,6 @@ class _WorkflowStatus:
             current_turn=self._current_turn,
             turn_active=self.turn_active,
             turn_participants=self._turn_participants,
-            last_event_seq=self._event_seq,
             pending_turns=[
                 PendingTurn(
                     turn_number=self._current_turn + i + 1,
@@ -2042,7 +2015,7 @@ class AgentWorkflowRunner:
         self,
         config: AgentConfig,
         *,
-        stream: WorkflowStream | ContribStream | StreamBackend,
+        stream_default: StreamBackend,
         approval_policy_default: ToolApprovalPolicy,
         auto_approval_criteria_default: AutoApprovalCriteria | None = None,
         auto_mode_evaluator: AutoModeEvaluator | None = None,
@@ -2052,7 +2025,7 @@ class AgentWorkflowRunner:
 
             self._runner = AgentWorkflowRunner(
                 config,
-                stream=WorkflowStream(),
+                stream_default=WorkflowStreams(),
                 approval_policy_default=ToolApprovalPolicy.allow_inherently_safe(),
             )
 
@@ -2061,13 +2034,9 @@ class AgentWorkflowRunner:
         (``approval_policy_default`` is required — the author must make a deliberate
         safe-by-default choice).
 
-        ``stream`` picks where the agent publishes its turn events, and each agent picks its
-        own. A ``WorkflowStream`` of ``temporalio.contrib.workflow_streams`` keeps them in the
-        workflow's own history and runs on a released SDK. A ``ContribStream`` puts the whole
-        agent tree on one Stream of the SDK's Streams API. It needs a temporalio build that has
-        that API (``just install-streams-sdk``) and a Stream Store on the Worker's client. Any
-        other ``StreamBackend`` with ``open_sink()`` works too. A subagent publishes where its
-        parent does, whatever it passes here. The README compares the two.
+        ``stream_default`` selects the root's event transport. ``WorkflowStreams()`` uses
+        workflow history. ``ContribStream()`` uses one Store stream for the tree. A subagent
+        inherits its parent's selection through ``config.stream``.
 
         ``auto_approval_criteria_default`` is the agent's built-in auto-mode rulebook (see
         :class:`AutoApprovalCriteria`) — the named criteria sets its own tools point at, and
@@ -2134,25 +2103,22 @@ class AgentWorkflowRunner:
         # generates its own. workflow.uuid4 is deterministic in-workflow (offline unit tests patch
         # it). Distinct from the full workflow_id, which the model/UI never needs to reproduce.
         self._agent_id: str = config.agent_id or workflow.uuid4().hex[:AGENT_ID_LENGTH]
-        # The run this runner publishes for, so a participant of this run that is finalized
-        # inside another run's activation can tell (``_in_own_run``). Offline construction
-        # (unit tests) has no run.
+        # Coroutine teardown can run inside a different workflow's activation.
         self._run_id: str | None = workflow.info().run_id if workflow.in_workflow() else None
-        # A place in the config overrides the agent's own ``stream=``.
         place = config.stream
-        backend = callable(getattr(type(stream), "open_sink", None))
-        self._sink: _WorkflowStreamsSink | Any
-        if place is not None and not place.ref:
-            # Built in this method because ``WorkflowStream`` accepts only a caller named
-            # ``__init__``.
-            own = cast(WorkflowStream, stream) if not backend else WorkflowStream()
-            self._sink = _WorkflowStreamsSink(own)
-        elif place is not None:
-            self._sink = _contrib_stream().open_place(place)
-        elif backend:
-            self._sink = cast(StreamBackend, stream).open_sink()
+        self._sink: EventSink
+        if place is None:
+            self._sink = stream_default.open_sink(self._agent_id)
+        elif place.transport == "workflow_streams":
+            self._sink = WorkflowStreams().open_sink(self._agent_id)
         else:
-            self._sink = _WorkflowStreamsSink(stream)
+            with workflow.unsafe.imports_passed_through():
+                from temporal_agent_harness.harness.contrib_stream import open_place
+
+            self._sink = open_place(place.model_copy(update={"agent_id": self._agent_id}))
+        self._recorded_stream = False
+        if self._sink.place is not None:
+            self._record_stream()
         _assert_async_auto_mode_evaluator(auto_mode_evaluator)
         _assert_auto_mode_has_an_evaluator(approval_policy, auto_mode_evaluator)
         self._auto_mode_evaluator = auto_mode_evaluator
@@ -2161,7 +2127,6 @@ class AgentWorkflowRunner:
             approval_policy=approval_policy,
             auto_approval_criteria=auto_approval_criteria,
             has_auto_approval_evaluator=auto_mode_evaluator is not None,
-            event_seq=config.stream.seq if config.stream is not None else 0,
         )
         # An evaluator that can never be reached is almost always a wiring slip, but it is a
         # LEGAL posture — "available now, switched on later by a message handler" — so this
@@ -2194,16 +2159,9 @@ class AgentWorkflowRunner:
         # Steering queued by ``steer`` for the open turn, oldest first. Emptied by
         # ``claim_steering``, or dropped when the turn ends; it never outlives a turn.
         self._steering: list[SteeringMessage] = []
-        # The result of each message that came through ``send_subagent_message``, for
-        # ``await_message``. ``None`` until its turn ends, and dropped once it is returned. The
-        # run before a continue-as-new passes on the results that no one has read.
-        self._message_results: dict[str, MessageResult | None] = {
-            result.message_id: result for result in config.unclaimed_results
-        }
-        # Results of messages whose turn is still open, by turn id.
-        self._turn_results: dict[str, list[MessageResult]] = {}
-        # How many ``await_message`` handlers wait for each message. Close waits for them.
-        self._waiters: dict[str, int] = {}
+        # Replies wait for the end of the shared turn, even after their own handler returns.
+        self._turn_replies: list[tuple[asyncio.Future[MessageResult], MessageResult]] = []
+        self._active_subagent_updates = 0
 
         # Register protocol handlers dynamically so the containing workflow doesn't need to.
         workflow.set_update_handler(
@@ -2211,18 +2169,10 @@ class AgentWorkflowRunner:
             self._handle_send_agent_message,
             validator=self._validate_send_agent_message,
         )
-        # A parent's subagent turn comes in through the same admission. The child keeps the
-        # result for ``await_message``, so the parent gets the reply from the child and not from
-        # its events. Only the harness sends these, so they are not in ``agent_interface``.
         workflow.set_update_handler(
             SEND_SUBAGENT_MESSAGE_UPDATE,
             self._handle_send_subagent_message,
             validator=self._validate_send_subagent_message,
-        )
-        workflow.set_update_handler(
-            AWAIT_MESSAGE_UPDATE,
-            self._handle_await_message,
-            validator=self._validate_await_message,
         )
         # ``tool_approval`` is a SEPARATE update on purpose — do NOT merge it into
         # ``send_agent_message``. They serve opposite roles and that separation is
@@ -2272,95 +2222,53 @@ class AgentWorkflowRunner:
 
     async def _handle_send_agent_message(self, message: AgentMessage) -> AgentMessageReply:
         """Admit one message and return immediately. See :meth:`_admit`."""
-        # The reply gives the place, and a read of a Stream that nobody created fails at once.
+        # The Store may still be creating the stream during startup.
         await self._stream_opened()
+        self._validate_send_agent_message(message)
         return self._admit(message)
 
     async def _stream_opened(self) -> None:
-        """Wait until a root agent's Stream exists, before the place goes out in a reply, a
-        subagent or an activity. A status names the Stream before then, and its reader waits for
-        the create."""
-        opened = getattr(self._sink, "opened", None)
-        if opened is not None:
-            await opened()
+        await self._sink.opened()
+        self._record_stream()
 
-    async def _handle_send_subagent_message(self, message: SubagentMessage) -> AgentMessageReply:
-        """Admit a parent's message, and keep its result for ``await_message``."""
-        reply = self._admit(message.message, dispatch=message.dispatch)
-        self._message_results[reply.message_id] = None
-        return reply
+    def _record_stream(self) -> None:
+        if not self._recorded_stream and workflow.in_workflow():
+            place = self._sink.place
+            assert place is not None
+            workflow.upsert_memo({AGENT_STREAM_MEMO: place.model_dump(mode="json")})
+            self._recorded_stream = True
 
-    def _validate_send_subagent_message(self, message: SubagentMessage) -> None:
-        """Refuse a dispatch that is not from this agent's parent.
+    def _validate_send_subagent_message(self, dispatch: SubagentMessage) -> None:
+        self._validate_send_agent_message(dispatch.message)
 
-        It stops a mistake, not a forged dispatch, since any client can derive the parent's
-        agent id and Stream id.
-        """
-        self._validate_send_agent_message(message.message)
-        # Only a parent sends it, and on a Stream the child writes the parent's marker. So the
-        # dispatch must come from this agent's parent, on this agent's own Stream.
-        parent = message.dispatch.parent_stream_context
-        own_parent = self._agent_id.rpartition("-")[0]
-        place = self._sink.place
-        started_by = workflow.info().parent
-        foreign = started_by is None or parent.agent_id != own_parent
-        if parent.ref is not None:
-            # The Stream is the root agent's, and a root agent is no subagent.
-            foreign = foreign or (
-                place is None
-                or parent.ref.get("id") != place.ref.get("id")
-                or place.owner()[0] == workflow.info().workflow_id
-            )
-        if foreign:
-            raise ApplicationError(
-                "send_subagent_message must come from this agent's parent",
-                type="NotTheParent",
-                non_retryable=True,
-            )
-
-    async def _handle_await_message(self, message_id: str) -> MessageResult:
-        """Wait until a message from ``send_subagent_message`` is done, and return its result."""
-        # Another waiter can take the result between the validator and this handler.
-        self._validate_await_message(message_id)
-        self._waiters[message_id] = self._waiters.get(message_id, 0) + 1
+    async def _handle_send_subagent_message(self, dispatch: SubagentMessage) -> MessageResult:
+        await self._stream_opened()
+        self._validate_send_agent_message(dispatch.message)
+        completed: asyncio.Future[MessageResult] = asyncio.get_running_loop().create_future()
+        self._active_subagent_updates += 1
         try:
-            # A close still drains the open turn, so the result can come after the close.
+            reply = self._admit(dispatch.message, dispatch_id=dispatch.dispatch_id, done=completed)
             await workflow.wait_condition(
-                lambda: message_id not in self._message_results
-                or self._message_results[message_id] is not None
-                or (self._closed and not self._status.turn_active)
+                lambda: completed.done() or (self._closed and not self._status.turn_active)
             )
-            # A reader of the parent stops at the parent's turn_end, so this agent writes its
-            # last events, such as its turn_end, before the parent gets the answer.
-            settled = getattr(self._sink, "settled", None)
-            if settled is not None:
-                await settled()
+            if not completed.done():
+                raise ApplicationError(
+                    f"agent closed before message {reply.message_id!r} finished",
+                    type="AgentClosed",
+                    non_retryable=True,
+                )
+            # A parent can publish its reply as soon as this Update returns.
+            await self._sink.settled()
+            return completed.result()
         finally:
-            self._waiters[message_id] -= 1
-            if not self._waiters[message_id]:
-                del self._waiters[message_id]
-        self._validate_await_message(message_id)
-        result = self._message_results.get(message_id)
-        # Every waiter of the message gets the result. A waiter that comes after that finds
-        # no message and fails at once.
-        if message_id not in self._waiters:
-            self._message_results.pop(message_id, None)
-        if result is None:
-            raise ApplicationError(
-                f"agent closed before message {message_id!r} finished",
-                type="AgentClosed",
-                non_retryable=True,
-            )
-        return result
-
-    def _validate_await_message(self, message_id: str) -> None:
-        if message_id not in self._message_results:
-            raise ApplicationError(
-                f"Unknown message {message_id!r}.", type="UnknownMessage", non_retryable=True
-            )
+            self._active_subagent_updates -= 1
 
     def _admit(
-        self, message: AgentMessage, *, dispatch: SubagentDispatch | None = None
+        self,
+        message: AgentMessage,
+        *,
+        dispatch_id: str | None = None,
+        done: asyncio.Future[MessageResult] | None = None,
     ) -> AgentMessageReply:
         """Admit one message and return immediately — the ADMISSION half of dispatch.
 
@@ -2382,6 +2290,8 @@ class AgentWorkflowRunner:
         the ``message_accepted`` event and every later event of its dispatch share one id — and
         the sender gets that id back on the reply without having to read the stream for it.
         """
+        place = self._sink.place
+        assert place is not None
         accepted_offset = self._sink.accepted_offset()
         accepted_cursor = self._sink.accepted_cursor()
         handler = self._handlers[message.type]  # validator rejected an unknown type
@@ -2400,6 +2310,7 @@ class AgentWorkflowRunner:
                     turn_id=turn_id,
                     turn_number=turn_number,
                     message_id=message_id,
+                    done=done,
                 )
             )
         else:
@@ -2416,11 +2327,17 @@ class AgentWorkflowRunner:
                     turn_id=turn_id,
                     turn_number=turn_number,
                     message_id=message_id,
+                    done=done,
                 )
             )
 
-        if dispatch is not None and dispatch.parent_stream_context.ref is not None:
-            self._announce_dispatch(message, dispatch, turn_number)
+        if dispatch_id is not None:
+            self._pub(
+                turn_id,
+                turn_number,
+                SubagentMessageDelivered(dispatch_id=dispatch_id, subagent_turn=turn_number),
+                message_id=message_id,
+            )
 
         # Published for EVERY admitted message, not only a queued one: it is the only event
         # carrying what was sent, and a joining message gets no ``turn_started`` of its own to
@@ -2444,36 +2361,7 @@ class AgentWorkflowRunner:
             disposition=disposition,
             accepted_offset=accepted_offset,
             accepted_cursor=accepted_cursor,
-            stream=self.stream,
-        )
-
-    def _announce_dispatch(
-        self, message: AgentMessage, dispatch: SubagentDispatch, turn_number: int
-    ) -> None:
-        """Publish the parent's ``subagent_message_sent``, stamped with the parent's agent id.
-
-        On ``ContribStream`` the child publishes it, in the Workflow Task that admits the
-        message. Both agents write one Stream, so every reader gets the marker before
-        the child's events. A send that Temporal deduplicates publishes it once.
-        """
-        parent = dispatch.parent_stream_context
-        if not self._in_own_run():
-            return
-        self._sink.publish(
-            AgentEvent(
-                event=SubagentMessageSent(
-                    subagent_id=self._agent_id,
-                    agent_key=dispatch.agent_key,
-                    workflow_id=workflow.info().workflow_id,
-                    handler=message.type,
-                    subagent_turn=turn_number,
-                ),
-                agent_id=parent.agent_id,
-                turn_id=parent.turn_id,
-                turn_number=parent.turn_number,
-                message_id=parent.message_id,
-                timestamp=workflow.time(),
-            )
+            stream=place,
         )
 
     def _validate_send_agent_message(self, message: AgentMessage) -> None:
@@ -2595,7 +2483,7 @@ class AgentWorkflowRunner:
     @property
     def current_status(self) -> AgentStatus:
         """A current :class:`AgentStatus` snapshot for in-workflow handlers."""
-        return self._status.to_agent_status()
+        return self._handle_agent_status()
 
     def set_approval_policy(self, policy: ToolApprovalPolicy) -> None:
         """Swap the agent's tool-approval policy at runtime.
@@ -3154,15 +3042,7 @@ class AgentWorkflowRunner:
     def _handle_agent_status(self) -> AgentStatus:
         status = self._status.to_agent_status()
         status.stream = self.stream
-        before_create = getattr(self._sink, "place_before_create", None)
-        if status.stream is None and before_create is not None:
-            # A root on a Stream answers before its create returns, and a status with no
-            # place would send a reader to Workflow Streams.
-            place = before_create()
-            if place is not None:
-                status.stream = place.model_copy(
-                    update={"agent_id": self._agent_id, "seq": self._status.event_seq}
-                )
+        status.stream_pending = not self._sink.is_settled
         return status
 
     def _handle_agent_interface(self) -> list[AcceptedFunction]:
@@ -3269,44 +3149,13 @@ class AgentWorkflowRunner:
         ctx = self._status.current_stream_context
         if ctx is None:
             return None
-        update: dict[str, Any] = {"message_id": _CURRENT_MESSAGE_ID.get()}
-        ref = self._sink.activity_ref()
-        if ref is not None:
-            # An activity gets the ref only in its input. A subagent's activities publish on
-            # the root's Stream.
-            update["ref"] = ref
-        return ctx.model_copy(update=update)
+        return ctx.model_copy(
+            update={"message_id": _CURRENT_MESSAGE_ID.get(), "stream": self.stream}
+        )
 
     @property
     def stream(self) -> AgentStream | None:
-        """Where this agent publishes on ``ContribStream``, or ``None``."""
-        place = self._sink.place
-        if place is None:
-            return None
-        return place.model_copy(
-            update={
-                "agent_id": self._agent_id,
-                "seq": self._status.event_seq,
-                "cursor": self._sink.accepted_cursor(),
-            }
-        )
-
-    def continue_as_new_config(self, config: AgentConfig) -> AgentConfig:
-        """``config`` for the next run, so it writes the same Stream and keeps counting events.
-
-        Pass the result to ``workflow.continue_as_new``. On Workflow Streams it keeps
-        ``config.stream``, so a subagent stays on them. On ``ContribStream``, a
-        run after ``workflow.continue_as_new(config)`` without it counts events from zero, and
-        its first send gives a cursor from the start of the Stream.
-        """
-        stream = self.stream if self._sink.place is not None else config.stream
-        return config.model_copy(
-            update={
-                "stream": stream,
-                "agent_id": self._agent_id,
-                "unclaimed_results": self._unclaimed(),
-            }
-        )
+        return self._sink.place
 
     def _handle_close(self) -> None:
         self._close(CloseReason.REQUESTED)
@@ -3380,22 +3229,14 @@ class AgentWorkflowRunner:
         # inside its update handler, so the handler-level signal would not see it. The
         # refcount is also the same counter that closes the turn bracket, so "the turn ended"
         # and "it is safe to complete" cannot disagree.
+        while self._joining:
+            self._spawn_participant(agent, self._joining.pop(0), joined=True)
         await workflow.wait_condition(lambda: not self._status.turn_active)
         reason = self._status.close_reason
         if reason is not None:
             self._pub("", 0, AgentClosed(reason=reason), message_id=None)
-        # An ``await_message`` that the close released still has to return its answer.
-        await workflow.wait_condition(lambda: not self._waiters)
-        # A parent reads a result in a second call after its send, so a result can be ready
-        # with no reader yet. Give that reader time before the run ends.
-        if self._unclaimed():
-            try:
-                await workflow.wait_condition(
-                    lambda: not self._unclaimed() and not self._waiters,
-                    timeout=_RESULT_CLAIM_GRACE,
-                )
-            except asyncio.TimeoutError:
-                pass
+        await workflow.wait_condition(lambda: self._active_subagent_updates == 0)
+        await self._sink.settled()
 
     async def _wait_for_work(self) -> None:
         """Wait until there is something for the turn loop to do, or the agent closes.
@@ -3424,9 +3265,6 @@ class AgentWorkflowRunner:
                 # so the agent is no longer idle and stays open.
                 if self._idle:
                     self._close(CloseReason.IDLE_TIMEOUT_EXPIRED)
-
-    def _unclaimed(self) -> list[MessageResult]:
-        return [result for result in self._message_results.values() if result is not None]
 
     def _spawn_participant(self, agent: object, admitted: _Admission, *, joined: bool) -> None:
         """Run one admitted message inside its turn, as its own asyncio task.
@@ -3468,8 +3306,7 @@ class AgentWorkflowRunner:
             result = await self._dispatch_turn(agent, admitted, joined=joined)
         except Exception as e:  # noqa: BLE001 — surface ANY failure, keep the agent alive
             if not self._in_own_run():
-                # Finalized from another run's activation (see ``_in_own_run``). This turn is
-                # being abandoned, the same as below.
+                self._log_teardown("participant error")
                 self._status.leave_turn()
                 raise
             self._pub(turn_id, turn_number, MessageHandlerError(message=str(e)))
@@ -3488,8 +3325,8 @@ class AgentWorkflowRunner:
             output = result.model_dump(mode="json")
             self._pub(turn_id, turn_number, MessageHandlerEnd(output=output))
             outcome.output = output
-        if admitted.message_id in self._message_results:
-            self._turn_results.setdefault(turn_id, []).append(outcome)
+        if admitted.done is not None:
+            self._turn_replies.append((admitted.done, outcome))
         # Reached whether the handler returned or raised — both are real completions, unlike
         # the teardown path above. Announce turn_end ONLY when this was the turn's LAST
         # participant: it is the quiescence signal a client disconnects on, so emitting it
@@ -3504,10 +3341,10 @@ class AgentWorkflowRunner:
                     turn_id, turn_number, SteeringDropped(steering_ids=dropped), message_id=None
                 )
             self._pub(turn_id, turn_number, TurnEnded(), message_id=None)
-            # A parent gets the result only at the turn's end, so the child's turn is over.
-            for done in self._turn_results.pop(turn_id, []):
-                done.stream_offset = self._sink.accepted_offset()
-                self._message_results[done.message_id] = done
+            for completed, reply in self._turn_replies:
+                reply.stream_offset = self._sink.accepted_offset()
+                completed.set_result(reply)
+            self._turn_replies.clear()
 
     async def _dispatch_turn(
         self, agent: object, admitted: _Admission, *, joined: bool
@@ -3595,20 +3432,12 @@ class AgentWorkflowRunner:
         ``timedelta(0)``, overriding both ``config`` and the child's own default."""
         handle = self._fresh_subagent_handle()
         workflow_id = f"{agent_key}-subagent-{workflow.uuid4()}"
-        # Push the handle down as the child's own agent_id so the child stamps it on every event
-        # it publishes — unifying "the id the parent references this subagent by" with "the id on
-        # the subagent's own stream", which is what lets a client merge the two streams coherently
-        # (and, since the handle is tree-unique, group by agent_id without collisions); a
-        # caller-supplied agent_id would not match the parent's handle. close_after_idle is
-        # overridden to 0 (see the docstring). On a Stream, the child also gets the place to
-        # publish on, which is this tree's Stream. Everything else passes through.
+        # The child publishes under the parent's handle and stays available until stopped.
         child_config = (config if config is not None else AgentConfig()).model_copy(
             update={
                 "agent_id": handle,
                 "close_after_idle": timedelta(0),
                 "stream": self._sink.child_place(handle),
-                # The results this agent's own run passed on are not the child's.
-                "unclaimed_results": [],
             }
         )
         await workflow.start_child_workflow(
@@ -3690,20 +3519,28 @@ class AgentWorkflowRunner:
                 non_retryable=True,
             )
         try:
-            # The dispatch marker (SubagentMessageSent) is published by the activity itself,
-            # WHEN it actually sends the message to the child — not here at execute_activity
-            # dispatch time (there's a real gap before the activity runs). Mirrors how tool
-            # activities publish tool_start from inside the activity. We pass the parent's turn
-            # context + handle/agent_key so the activity can publish onto THIS agent's stream;
-            # the activity's heartbeat memo dedupes the publish across retries (it only fires on
-            # a fresh send, never on a heartbeat-resume).
-            stream_context = self.current_stream_context
-            if stream_context is None:
+            ctx = self.current_stream_context
+            if ctx is None:
                 raise ApplicationError(
-                    "run_subagent_turn called with no active turn to publish against",
+                    "run_subagent_turn called outside a turn",
                     type="NoActiveTurn",
                     non_retryable=True,
                 )
+            dispatch_id = str(workflow.uuid4())
+            self._pub(
+                ctx.turn_id,
+                ctx.turn_number,
+                SubagentMessageSent(
+                    dispatch_id=dispatch_id,
+                    subagent_id=inst.handle,
+                    agent_key=inst.agent_key,
+                    workflow_id=inst.workflow_id,
+                    handler=msg_type,
+                    from_offset=inst.last_consumed_offset,
+                )
+            )
+            # A fast child could append its delivery before the parent's buffered send.
+            await self._sink.settled()
             try:
                 result = await workflow.execute_activity(
                     RUN_SUBAGENT_TURN_ACTIVITY,
@@ -3711,40 +3548,22 @@ class AgentWorkflowRunner:
                         child_workflow_id=inst.workflow_id,
                         type=msg_type,
                         payload=payload,
-                        from_offset=inst.last_consumed_offset,
-                        handle=inst.handle,
-                        agent_key=inst.agent_key,
-                        parent_stream_context=stream_context,
+                        dispatch_id=dispatch_id,
                     ),
                     start_to_close_timeout=DEFAULT_SUBAGENT_START_TO_CLOSE_TIMEOUT,
                     heartbeat_timeout=DEFAULT_SUBAGENT_HEARTBEAT_TIMEOUT,
                     result_type=SubagentTurnResult,
                 )
             except ActivityError as activity_error:
-                # The activity's ApplicationError arrives as this ActivityError's cause.
                 e = activity_error.cause
-                if not isinstance(e, ApplicationError):
-                    raise
-                # A turn the child ACCEPTED but that then errored (or produced no reply) opened
-                # a bracket on our stream that must be closed. A pre-acceptance rejection ran
-                # no child turn, so there is nothing to close.
-                if e.type in ("SubagentTurnError", "SubagentNoReply"):
-                    # Close the bracket on the child's ACTUAL accepted turn number, which the
-                    # activity threads through the error details. The opening
-                    # ``subagent_message_sent`` was published with that same number
-                    # (``progress.turn_number``), and the close gate keys on
-                    # ``(workflow_id, subagent_turn)``; using one source on both sides makes
-                    # the key match by construction.
-                    accepted_turn = self._accepted_turn_from_error(e)
-                    # The child ran (and errored on) that turn — it still emitted its own
-                    # turn_end — so we MUST close the [message_sent … reply_received] bracket on
-                    # OUR stream, or a client merge would wedge waiting on a reply that never
-                    # comes. (A pre-acceptance rejection ran no child turn → no bracket → no
-                    # publish.) outcome="error" since this turn produced no usable reply.
-                    self._publish_subagent_reply_received(
-                        inst, msg_type, accepted_turn, outcome="error"
-                    )
-                if e.type == "AgentClosed":
+                turn = None
+                if isinstance(e, ApplicationError) and e.type == "SubagentTurnError":
+                    turn = self._accepted_turn_from_error(e)
+                    inst.last_consumed_offset = e.details[0]["stream_offset"]
+                self._publish_subagent_reply_received(
+                    inst, msg_type, dispatch_id, turn, outcome="error"
+                )
+                if isinstance(e, ApplicationError) and e.type == "AgentClosed":
                     # Something other than this parent closed or ended the child, so the handle
                     # is dead. Drop it, as stop_subagent would, and tell the model how to go on.
                     self._forget_closed_subagent(inst)
@@ -3761,7 +3580,9 @@ class AgentWorkflowRunner:
             # the reply — BEFORE ``release_gate()`` in the finally, so this turn's reply_received
             # is published ahead of the next gathered turn's message_sent (the merge relies on
             # per-subagent brackets never overlapping; see run_subagent_turn's FIFO gate).
-            self._publish_subagent_reply_received(inst, msg_type, result.turn_number, outcome="ok")
+            self._publish_subagent_reply_received(
+                inst, msg_type, dispatch_id, result.turn_number, outcome="ok"
+            )
             return result.output
         finally:
             inst.release_gate()
@@ -3781,15 +3602,7 @@ class AgentWorkflowRunner:
 
     @staticmethod
     def _accepted_turn_from_error(e: ApplicationError) -> int:
-        """The child's ACTUAL accepted turn number, threaded through the activity's error details.
-
-        On an accepted-but-errored child turn the ``run_subagent_turn`` activity raises an
-        ``ApplicationError`` carrying ``{"subagent_turn": <the child's real accepted turn>}`` — the
-        SAME number the activity stamped on the opening ``subagent_message_sent``. We close the
-        bracket on that exact key so the client merge's close gate (keyed on
-        ``(workflow_id, subagent_turn)``) always matches. The activity is the only source of
-        that number on the parent side, so its absence is a contract violation, raised loudly
-        rather than guessed around."""
+        """Match an accepted failure to the child's turn."""
         for detail in e.details or ():
             if isinstance(detail, dict) and "subagent_turn" in detail:
                 return int(detail["subagent_turn"])
@@ -3803,26 +3616,18 @@ class AgentWorkflowRunner:
         self,
         inst: _SubagentInstance,
         handler: str,
-        subagent_turn: int,
+        dispatch_id: str,
+        subagent_turn: int | None,
         *,
         outcome: Literal["ok", "error"],
     ) -> None:
-        """Publish the :class:`SubagentReplyReceived` close marker for one subagent turn.
-
-        Published IN-WORKFLOW (not from the activity) — the agent *is* the workflow, so
-        "received" must mean the AGENT (this workflow) has the reply in hand, not merely that the
-        ``run_subagent_turn`` activity (potentially on another machine) returned. In-workflow is
-        also deterministic and needs no heartbeat dedup, unlike the activity-published
-        ``subagent_message_sent`` (which must survive activity retries). Mirrors
-        ``SubagentMessageSent``'s correlation fields so a client stream-merge can match the
-        bracket on ``(workflow_id, subagent_turn)``.
-        """
         self.publish(
             SubagentReplyReceived(
                 subagent_id=inst.handle,
                 agent_key=inst.agent_key,
                 workflow_id=inst.workflow_id,
                 handler=handler,
+                dispatch_id=dispatch_id,
                 subagent_turn=subagent_turn,
                 outcome=outcome,
             )
@@ -3854,7 +3659,7 @@ class AgentWorkflowRunner:
         Use from within a ``@activity.defn`` that needs to publish
         turn events (e.g. ``reply_delta`` chunks from a streaming model
         call) to its parent workflow's :class:`WorkflowStream`, or to the
-        Stream in ``context.ref``.
+        Store stream in ``context.stream``.
 
         Encapsulates the :class:`WorkflowStreamClient` or ``AppendBuffer``
         lifecycle (entered for batched flushing, exited so the tail drains before
@@ -3880,7 +3685,9 @@ class AgentWorkflowRunner:
             (resolved from the activity context) and the given turn.
         """
         interval = DEFAULT_PUBLISH_BATCH_INTERVAL if batch_interval is None else batch_interval
-        if context.ref is not None:
+        if context.stream is None:
+            raise ValueError("activity stream location is missing")
+        if context.stream.transport == "contrib_stream":
             from temporal_agent_harness.harness.contrib_stream import activity_publisher
 
             async with activity_publisher(context, max_delay=interval) as buffered:
@@ -4017,13 +3824,15 @@ class AgentWorkflowRunner:
 
     # -- Internal -----------------------------------------------------------
 
-    def _in_own_run(self) -> bool:
-        """Whether the workflow event loop running this code is this runner's own run.
+    def _log_teardown(self, operation: str) -> None:
+        # A workflow logger would attribute this event to the run doing garbage collection.
+        logging.getLogger(__name__).debug(
+            "Skipped %s during teardown of agent %s (run %s)",
+            operation, self._agent_id, self._run_id,
+        )
 
-        False when a coroutine of this run is being finalized by the garbage collector inside
-        another run's activation. There the ambient runtime (``workflow.time()``, a Stream
-        write's Local Activity) is that other run's. True offline, where there is no run.
-        """
+    def _in_own_run(self) -> bool:
+        """Teardown of an evicted coroutine can see another run's clock and activity scheduler."""
         if self._run_id is None:
             return True
         return workflow.in_workflow() and workflow.info().run_id == self._run_id
@@ -4047,6 +3856,7 @@ class AgentWorkflowRunner:
         which publishes ``message_accepted`` for a message that has not started running yet.
         """
         if not self._in_own_run():
+            self._log_teardown(event.type)
             return
         self._sink.publish(
             AgentEvent(
@@ -4061,7 +3871,6 @@ class AgentWorkflowRunner:
                     _CURRENT_MESSAGE_ID.get() if isinstance(message_id, _Ambient) else message_id
                 ),
                 timestamp=workflow.time(),
-                seq=self._status.next_event_seq(),
             )
         )
 

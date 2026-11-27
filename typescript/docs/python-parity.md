@@ -84,15 +84,17 @@ change, or adds a row here saying which SDK has it and why.
 
 | Area | Python | TypeScript |
 | --- | --- | --- |
-| Where an agent publishes its turn events | The agent's required `stream=`: `ContribStream()`, a Stream of the SDK's Streams API that the whole agent tree shares, or `WorkflowStream()` | Workflow Streams only |
-| Reading an agent (`agent_client`) | Either event stream, from an opaque resume point (`ResumePoint`) | Workflow Streams, from a root-stream offset |
-| A subagent's reply | The child's `await_message` update returns it, after the parent sends with `send_subagent_message` | The child's `message_handler_end` on its stream |
+| Event storage | `stream_default=WorkflowStreams()` or `ContribStream()` | Workflow Streams only |
+| Direct stream readers | Workflow Streams and Brook Store adapters | Workflow Streams and a supplied `EventReaderFactory` for Brook. No built-in Brook adapter |
+
+Both clients use the declared `agent_stream` memo and transport-tagged resume tokens.
+Both runtimes return subagent results through `send_subagent_message` after the child turn ends.
+The browser client reads either transport through the Python HTTP service.
 
 ### Not yet the same
 
 - A tool that raises an `ApplicationError` publishes `tool_error` with Python's `str()` of it,
   which starts with the error's type (`ToolOutputNotJson: tool 'x' returned ...`); TypeScript's
   `tool_error.message` is the error's own message.
-- A subagent tree across the two SDKs. A Python parent can't send to a TypeScript child, which has
-  no `send_subagent_message` update. A Python child of a TypeScript parent passes
-  `stream=WorkflowStream()`, since the parent reads the child's Workflow Streams log.
+- The shared subagent protocol supports Workflow Streams in both SDKs. Mixed-language agent
+  trees have not been tested. TypeScript agents cannot join a Brook-backed agent tree.

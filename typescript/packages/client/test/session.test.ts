@@ -225,13 +225,17 @@ test("a subagent's approvals and callbacks are answered at the subagent's own wo
   const f = new Frames();
   const root = { message_id: "a" };
   const child = { agent_id: "root.s1", message_id: "c1" };
-  const sub = { subagent_id: "root.s1", agent_key: "helper", workflow_id: "wf-s1", handler: "ask", subagent_turn: 1 };
+  const sub = {
+    subagent_id: "root.s1", agent_key: "helper", workflow_id: "wf-s1",
+    handler: "ask", dispatch_id: "dispatch",
+  };
   const hold = deferred();
   const transport = new ScriptedTransport([
     [
       f.make("message_accepted", { handler: "ask", payload: {}, disposition: "opened" }, root),
       f.make("turn_started"),
       f.make("subagent_message_sent", { ...sub, from_offset: 0 }, root),
+      f.make("subagent_message_delivered", { dispatch_id: "dispatch", subagent_turn: 1 }, child),
       f.make("message_accepted", { handler: "ask", payload: {}, disposition: "opened" }, child),
       f.make("tool_approval_requested", { tool_id: "gate", tool_name: "rm", tool_input: {} }, child),
       f.make("callback_requested", { tool_id: "cb", tool_name: "photo", tool_input: {}, output_schema: {} }, child),

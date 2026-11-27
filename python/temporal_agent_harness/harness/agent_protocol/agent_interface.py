@@ -10,7 +10,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import timedelta
 from enum import StrEnum
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from urllib.parse import unquote
 
 from pydantic import (
@@ -635,53 +635,40 @@ class ToolApprovalPolicy(BaseModel):
 # ---------------------------------------------------------------------------
 
 
-class AgentStream(BaseModel):
-    """Where an agent publishes its turn events on ``ContribStream``.
+AGENT_STREAM_MEMO = "agent_stream"
 
-    Every agent of a tree writes the Stream that its root creates. So one read of the Stream
-    gives the whole tree in one order, and a reader keeps one agent's events by their
-    ``AgentEvent.agent_id``. An agent on Workflow Streams reports no ``AgentStream``. A parent on
-    Workflow Streams gives its subagents one with an empty ``ref``, which keeps them on
-    Workflow Streams too.
-    """
 
-    ref: dict[str, Any] = Field(
-        description="The root agent's Stream, as ``{\"id\": ..., \"store\": ...}``. Empty "
-        "means Workflow Streams."
-    )
-    agent_id: str | None = Field(
-        default=None,
-        description="The agent whose events a reader of this place keeps. ``None`` is a root "
-        "agent found without asking it. Its reader keeps the events of one-segment ids, since a "
-        "top-level agent makes a one-segment id for itself.",
-    )
-    seq: int = Field(
-        default=0,
-        description="How many events the agent has published from workflow code. A run that "
-        "continues as new passes it on, so ``AgentEvent.seq`` keeps counting.",
-    )
-    cursor: str = Field(
-        default="",
-        description="The cursor past the newest record that the agent's run chain wrote. A run "
-        "that continues as new passes it on, so its first send gives a cursor past the earlier "
-        "turns.",
-    )
+class WorkflowStreamsLocation(BaseModel):
+    """The agent's workflow publishes its own Workflow Streams log."""
+
+    transport: Literal["workflow_streams"] = "workflow_streams"
+    agent_id: str
+
+
+class ContribStreamLocation(BaseModel):
+    """The named Store and shared Stream that hold this agent tree's events."""
+
+    transport: Literal["contrib_stream"] = "contrib_stream"
+    agent_id: str
+    ancestor_ids: list[str]
+    store: str
+    stream_id: str
 
     def owner(self) -> tuple[str | None, str | None]:
-        """The workflow id and first run id of the root agent's run chain, if known.
-
-        A Stream that a Workflow creates has no owner. So the root agent picks its Stream id as
-        ``<workflow id>:<first run id>:<name>``, with each part percent-encoded, and this reads
-        the first two back.
-        """
-        parts = str(self.ref.get("id", "")).split(":")
+        """Recover the root run chain from the Stream id allocated at creation."""
+        parts = self.stream_id.split(":")
         if len(parts) != 3:
             return None, None
         return unquote(parts[0]) or None, unquote(parts[1]) or None
 
 
+AgentStream = Annotated[
+    WorkflowStreamsLocation | ContribStreamLocation, Field(discriminator="transport")
+]
+
+
 class MessageResult(BaseModel):
-    """What ``await_message`` returns once a message's turn has ended.
+    """What ``send_subagent_message`` returns once a message's turn has ended.
 
     The turn ends after the handler, so nothing the message started still runs. Exactly one
     of ``output`` and ``error`` is set.
@@ -768,14 +755,8 @@ class AgentConfig(BaseModel):
     subagent never closes on idle: its parent starts it with ``timedelta(0)``, so a child never
     closes under a parent still holding its handle.
 
-    ``stream`` is where a subagent publishes, on its parent's event stream (see
-    :class:`AgentStream`). The parent sets it with ``agent_id``. A run that continues as new
-    passes its own on with ``AgentWorkflowRunner.continue_as_new_config``. ``None`` → the
-    agent's own ``stream=`` choice.
-
-    ``unclaimed_results`` are the results of a parent's messages that the parent had not read
-    when the run continued as new, so the next run still gives them to ``await_message``.
-    ``continue_as_new_config`` sets it.
+    ``stream`` selects the event location. A parent passes its transport to each child.
+    Without an explicit location the runner uses the agent's ``stream_default``.
     """
 
     model_config = ConfigDict(ser_json_temporal="seconds")
@@ -785,7 +766,6 @@ class AgentConfig(BaseModel):
     agent_id: AgentId | None = None
     close_after_idle: timedelta | None = None
     stream: AgentStream | None = None
-    unclaimed_results: list[MessageResult] = Field(default_factory=list)
 
     @field_validator("close_after_idle")
     @classmethod
@@ -1001,16 +981,16 @@ class AgentMessageReply:
     streams. Workflow code can't read the head of a ``ContribStream`` Stream, so there it's the
     position past the newest Record that this run knows it wrote.
 
-    ``stream`` is where the agent publishes, or ``None`` on Workflow Streams.
+    ``stream`` names the publishing transport and location.
     """
 
     turn_number: int
     turn_id: str
     message_id: str
     disposition: MessageDisposition
+    stream: AgentStream
     accepted_offset: int = 0
     accepted_cursor: str = ""
-    stream: AgentStream | None = None
 
 
 @dataclass
@@ -1198,10 +1178,9 @@ class AgentStatus:
     # closes — and ``turn_end`` publishes — when this reaches 0, which is what makes
     # ``turn_active`` an honest answer rather than "the first participant is still going".
     turn_participants: int = 0
-    # The ``AgentEvent.seq`` of the newest event the agent published from workflow code. A
-    # stream position can't tell a reader that nothing comes after it, and this count can.
-    last_event_seq: int = 0
-    # Where the agent publishes, or ``None`` on Workflow Streams.
+    # An idle workflow can still have buffered or unacknowledged Store writes.
+    stream_pending: bool = False
+    # The root may still be waiting for a Store to return its location.
     stream: AgentStream | None = None
     pending_turns: list[PendingTurn] = field(default_factory=list)
     pending_approvals: list[PendingApproval] = field(default_factory=list)

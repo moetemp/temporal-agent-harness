@@ -95,7 +95,7 @@ class CallbackProbeAgent:
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=agent_stream(),
+            stream_default=agent_stream(),
             # Default: no gate, so the callback mechanics are isolated. The gating-parity test
             # overrides this per session via AgentConfig.approval_policy.
             approval_policy_default=ToolApprovalPolicy.dangerously_skip_all(),

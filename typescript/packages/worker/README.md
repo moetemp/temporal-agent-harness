@@ -124,3 +124,12 @@ package. The registry keeps the unprefixed queue name; the server applies the pr
 
 See the [registry and server documentation](https://github.com/temporal-community/temporal-agent-harness#run-the-web-ui--no-checkout-no-node)
 and [quickstart troubleshooting](https://github.com/temporal-community/temporal-agent-harness/tree/main/typescript/packages/core#troubleshooting).
+
+## Event readers
+
+`AgentClient` reads the agent's stream location from its Workflow memo. `attach({ resume })`
+accepts the opaque token returned with each event. A token for another transport is rejected.
+
+Workflow Streams has a built-in reader. Brook needs an `EventReaderFactory` supplied as the
+third `AgentClient` constructor argument. This package does not include a Brook Store adapter.
+Browser clients can read Brook agents through the Python HTTP server.

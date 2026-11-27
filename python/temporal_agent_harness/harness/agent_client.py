@@ -1,26 +1,20 @@
-# ABOUTME: Stateless agent-turn client for agent workflows, on either event stream.
-#
-# Abstracts a single agent turn — sending a user message to a Temporal workflow,
-# streaming intermediate tool events, and terminating when the turn ends (the
-# workflow's turn_end event) — into a single async iterator. Designed to be
-# resumable via an opaque resume point so that disconnects don't lose events.
-#
-# The agent says where it publishes (``AgentStatus.stream``, ``AgentMessageReply.stream``).
-# ``None`` is Workflow Streams, which this client reads through ``stream_merge``. Otherwise it is
-# a ``ContribStream`` Stream, which ``contrib_stream`` reads.
+# Readers use the declared transport so callers need no Store configuration rules.
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass
 from typing import Any, TypeVar
+from datetime import timedelta
 
 from pydantic import BaseModel
 
-from temporalio.client import Client, WithStartWorkflowOperation, WorkflowUpdateFailedError
-from temporalio.contrib.workflow_streams import WorkflowStreamClient
+from temporalio.client import (
+    Client, WithStartWorkflowOperation, WorkflowUpdateFailedError,
+    WorkflowQueryFailedError,
+)
+from temporalio.service import RPCError
 
 from temporalio.common import WorkflowIDConflictPolicy
 
@@ -29,7 +23,6 @@ from temporal_agent_harness.harness.agent_protocol import (
     AGENT_STATUS_QUERY,
     PROVIDE_CALLBACK_RESULT_UPDATE,
     SEND_AGENT_MESSAGE_UPDATE,
-    SEND_SUBAGENT_MESSAGE_UPDATE,
     TOOL_APPROVAL_UPDATE,
     AcceptedFunction,
     AgentConfig,
@@ -43,19 +36,19 @@ from temporal_agent_harness.harness.agent_protocol import (
     CallbackResultAck,
     PendingApproval,
     PendingCallback,
-    SubagentDispatch,
-    SubagentMessage,
     ToolApprovalDecision,
     ToolApprovalResult,
     AgentMessageReply,
 )
-from temporal_agent_harness.harness.stream_merge import (
-    DEFAULT_STALL_GRACE_SECONDS,
-    merge_stream,
-    select_live,
-    select_replay,
+from temporal_agent_harness.harness.stream_merge import DEFAULT_STALL_GRACE_SECONDS
+from temporal_agent_harness.harness.stream_reader import (
+    ResumePoint,
+    StreamReader,
+    StreamNotReadyError,
+    TurnCursorError as TurnCursorError,
+    declared_stream,
+    stream_reader,
 )
-from temporal_agent_harness.harness.stream_merge.cursor import Cursor
 
 # Client default: maximum seconds to wait for a turn to complete.
 DEFAULT_TURN_TIMEOUT = 300.0
@@ -142,54 +135,6 @@ class CallbackResultError(Exception):
 AgentStreamOutput = AgentEvent | AgentTurnError | AgentTurnTimeout
 
 
-class TurnCursorError(ValueError):
-    """A resume point that is not a position on the agent's stream."""
-
-
-@dataclass(frozen=True)
-class ResumePoint:
-    """Where a consumer of an agent's stream left off.
-
-    ``cursor`` is the stream position to resume from, empty for the beginning. On Workflow
-    Streams it is the merge's ROOT-stream offset, which advances only on root events (see
-    ``stream_merge.merge.MergedItem``). On ``ContribStream`` it is a position on
-    the tree's one Stream, which advances on every event. ``seq`` is the agent's own count of
-    workflow-published events as of that point (``AgentEvent.seq``). It tells a consumer that it
-    has caught up (``AgentStatus.last_event_seq``), which a stream position can't.
-
-    ``offset`` is the stream position of the event itself, on ``ContribStream``
-    only. An ``AttemptSuperseded`` event names the events to drop by their offsets, and has no
-    offset of its own. It is not part of the encoded point.
-    """
-
-    cursor: str = ""
-    seq: int = 0
-    offset: str = ""
-
-    def advance(self, *, cursor: str, seq: int | None, offset: str = "") -> ResumePoint:
-        """The point just past an event. An event with no seq of this agent keeps the last seq."""
-        return ResumePoint(cursor=cursor, seq=self.seq if seq is None else seq, offset=offset)
-
-    def encode(self) -> str:
-        """One string for a consumer to store and pass back as ``attach(resume=...)``."""
-        if not (self.cursor or self.seq):
-            return ""
-        return f"{self.seq}@{self.cursor}"
-
-    @classmethod
-    def decode(cls, text: str) -> ResumePoint:
-        """The point ``text`` encodes. Raises ``ValueError`` when the text is malformed."""
-        if not text:
-            return cls()
-        seq, sep, cursor = text.partition("@")
-        if not sep:
-            raise ValueError(f"not a resume point: {text!r}")
-        try:
-            return cls(cursor=cursor, seq=int(seq))
-        except ValueError:
-            raise ValueError(f"not a resume point: {text!r}") from None
-
-
 # The callback signature: (item, resume) -> T
 # ``resume`` is the resume point as of this item. The consumer records ``resume.encode()``
 # and passes it back as ``attach(resume=...)`` to resume.
@@ -197,7 +142,7 @@ OnItemCallback = Callable[[AgentStreamOutput, ResumePoint], T]
 
 # Decides, after each event, whether a read ends. It gets whether the event is the read
 # agent's own (not a subagent's) and the event.
-_ShouldStop = Callable[[bool, AgentEvent], Awaitable[bool]]
+_ShouldStop = Callable[[bool, AgentEvent, ResumePoint], Awaitable[bool]]
 
 
 # ---------------------------------------------------------------------------
@@ -362,41 +307,11 @@ class AgentClient:
         payload: dict[str, Any],
         *,
         update_id: str | None = None,
-        dispatch: SubagentDispatch | None = None,
     ) -> AgentMessageReply:
-        """Submit one message to the agent's front door, WITHOUT streaming the turn.
-
-        Internal harness primitive — phase 1 of a turn. Public callers use :meth:`send_message`
-        (the send-and-stream convenience); this and :meth:`_stream_turn` are the composable
-        halves it is built from, reused in-package (e.g. by the subagent-turn activity, which
-        sends then streams with its own dedup/heartbeat in between). Names the target
-        ``@agent.accepts`` handler (``msg_type``) and carries its input-model JSON
-        (``payload``), builds the ``AgentMessage`` envelope internally, and forwards it as the
-        ``send_agent_message`` update. Returns the accepted :class:`AgentMessageReply`
-        (``message_id`` / ``turn_id`` / ``turn_number`` / ``disposition``).
-
-        ``update_id`` is for retrying callers (e.g. the harness's own ``run_subagent_turn``
-        activity), which key it on an identity stable across their retries so a re-issued send
-        after a lost reply gets the original acceptance back rather than dispatching a second
-        message. Left ``None``, Temporal mints one.
-
-        ``dispatch`` is for the subagent-turn activity. With it, the message is sent as the
-        internal ``send_subagent_message`` update, and the child keeps its result for
-        ``await_message``.
-
-        Raises:
-            MidTurnRejectedError: The handler refuses mid-turn arrival and a turn is open.
-        """
+        """Keep the caller's Update ID so a retry cannot dispatch another message."""
         handle = self._temporal.get_workflow_handle(self._workflow_id)
         message = AgentMessage(type=msg_type, payload=payload)
         try:
-            if dispatch is not None:
-                return await handle.execute_update(
-                    SEND_SUBAGENT_MESSAGE_UPDATE,
-                    SubagentMessage(message=message, dispatch=dispatch),
-                    id=update_id,
-                    result_type=AgentMessageReply,
-                )
             return await handle.execute_update(
                 SEND_AGENT_MESSAGE_UPDATE,
                 message,
@@ -587,7 +502,7 @@ class AgentClient:
         target_turn_id = reply.turn_id
         target_message_id = reply.message_id
 
-        async def should_stop(own: bool, ev: AgentEvent) -> bool:
+        async def should_stop(own: bool, ev: AgentEvent, point: ResumePoint) -> bool:
             return (
                 own and ev.turn_id == target_turn_id and ev.event.type == AgentEventType.TURN_END
             )
@@ -596,8 +511,8 @@ class AgentClient:
             str(reply.accepted_offset) if reply.accepted_offset else ""
         )
         events = self._follow_tree(
-            place=reply.stream,
-            resume=ResumePoint(cursor=cursor),
+            reader=stream_reader(self._temporal, self._workflow_id, reply.stream),
+            resume=ResumePoint(transport=reply.stream.transport, cursor=cursor),
             skip_until_turn_id=target_turn_id,
             should_stop=should_stop,
             live=True,
@@ -636,66 +551,33 @@ class AgentClient:
         resume: str = "",
         subagent_stall_grace_seconds: float = DEFAULT_STALL_GRACE_SECONDS,
     ) -> AsyncIterator[T]:
-        """Reattach to a session and stream it as ONE logical stream, then tail live.
+        """Replay events and stop when the agent is idle.
 
-        ``resume`` controls where the read starts:
-
-        * **empty (default)**, a full replay from the beginning, for a blank-slate consumer (a
-          freshly loaded tab) that has no prior state. It replays past events, then tails live
-          until the agent is idle.
-        * **an encoded resume point**, to stream from that point onward, so already-seen events
-          are not re-sent.
-
-        ``on_item`` receives ``(item, resume)``. Record the latest ``resume.encode()`` and pass
-        it back to resume. How fine-grained that is depends on the event stream.
-
-        * **Workflow Streams.** The point is a ROOT-stream offset that advances ONLY on root
-          events. Every subagent event between two root events has the SAME point, so a
-          consumer that disconnects *mid a subagent's turn* and resumes will NOT re-receive the
-          rest of that subagent's turn detail (the merge starts past that subagent's
-          ``subagent_message_sent`` and never re-mounts it). The parent's reply and everything
-          after it still flow. A consumer that needs every subagent event across a mid-turn
-          reconnect re-attaches from the beginning.
-        * **ContribStream.** Every agent of the tree publishes on one Stream, so
-          the point advances on every event and a resume loses nothing.
-
-        Returns immediately (yields nothing) if there's nothing new to stream.
-
-        ``subagent_stall_grace_seconds`` is the liveness backstop of :meth:`send_message`, for
-        the merge that backs this attach on Workflow Streams.
-
-        Termination mirrors the per-turn close. On each root ``turn_end`` we re-query status
-        and stop once the workflow is idle and the event just emitted is the last one the agent
-        published (``AgentEvent.seq`` against ``AgentStatus.last_event_seq``). ``turn_end`` is the
-        only terminal there is. It fires when the last participant of a turn finishes, so it is a
-        true quiescence signal, and that lets a caller disconnect instead of keeping the stream
-        open forever.
-
-        A malformed ``resume`` raises ``ValueError``, and one that is not a position on the
-        agent's stream raises ``TurnCursorError`` (a ``ValueError`` too), both before anything
-        streams, so a caller can answer with a client error and start over.
+        Save the callback's encoded resume point to avoid repeating root events.
+        Workflow Streams resumes can omit child detail if the dispatch is before the point.
+        Brook resumes retain child detail because the tree uses one Stream.
         """
         point = ResumePoint.decode(resume)
-        status = await self.get_status()
-        # Checked here, so that a bad cursor fails before the response starts.
-        await self._check_cursor(status.stream, point.cursor)
-        # Already caught up (the point is at or past the agent's last word) and the agent is
-        # idle, so there is nothing to stream. A point with no seq, such as a send's ``resume`` or
-        # one made from a root offset, is caught up when nothing was written past it.
-        if not status.turn_active and not status.pending_turns:
-            if status.stream is not None and point.seq > status.last_event_seq:
-                # A run after a plain continue-as-new counts ``seq`` from zero again, so a
-                # point from an earlier run can be past it. Then the Stream's head decides.
-                caught_up = await self._at_head(status.stream, point.cursor)
-            else:
-                caught_up = point.seq >= status.last_event_seq or (
-                    point.seq == 0 and await self._at_head(status.stream, point.cursor)
-                )
-            if caught_up:
+        try:
+            place = await self.get_stream_location()
+        except StreamNotReadyError:
+            # A newly started Workflow may not have run its initialization task yet.
+            await self._status_for_read()
+            place = await self.get_stream_location()
+        reader = stream_reader(self._temporal, self._workflow_id, place)
+        await reader.check_cursor(point)
+        status = await self._status_for_read()
+        if (
+            status is not None
+            and not status.turn_active
+            and not status.pending_turns
+            and not status.stream_pending
+        ):
+            if await reader.at_head(point.cursor):
                 return self._empty()
         return self._attached(
             on_item=on_item,
-            place=status.stream,
+            reader=reader,
             resume=point,
             stall_grace_seconds=subagent_stall_grace_seconds,
         )
@@ -709,55 +591,42 @@ class AgentClient:
         self,
         *,
         on_item: OnItemCallback[T],
-        place: AgentStream | None,
+        reader: StreamReader,
         resume: ResumePoint,
         stall_grace_seconds: float,
     ) -> AsyncIterator[T]:
-        """Phase 2 of :meth:`attach`: read from ``resume`` to the next idle point, no skip.
-
-        Resuming mid-stream is safe on Workflow Streams too. A subagent whose turn began before
-        the point is never mounted (its detail is absent, its ``reply_received`` released by the
-        merge's unmounted-stuck give-up), while subagents dispatched at/after it merge normally."""
-
-        async def should_stop(own: bool, ev: AgentEvent) -> bool:
+        async def should_stop(own: bool, ev: AgentEvent, point: ResumePoint) -> bool:
             if not own:
                 return False
-            # Every terminal is a turn_end now: a turn is the interval the agent is
-            # non-idle, so there is no out-of-band action that completes without one.
-            #
-            # State registration is the one exception, because it publishes BEFORE any
-            # turn exists: declared state is registered when the runner is built in
-            # `@agent.init`, so its snapshot lands at the very front of the stream stamped
-            # `turn_number=0`,
-            # which is why it is matched on that rather than on being a snapshot. It is
-            # the only event a replay can end on that no `turn_end` will ever follow, so
-            # it has to be able to end one. Without this, attach delivered a brand-new
-            # session's one-event history and then blocked forever -- and in the console
-            # that closed a loop, because `creatingSession` is cleared when the first
-            # attach goes idle and it gates the composer, so the session just created
-            # could not be sent the message that would have ended the attach. (An agent
-            # registering several states puts one of these at each of its first n events; the
-            # seq check below is what keeps all but the last from ending the replay early.)
-            registration_snapshot = (
-                ev.event.type == AgentEventType.STATE_SNAPSHOT and ev.turn_number == 0
+            registration = ev.turn_number == 0 and ev.event.type in (
+                AgentEventType.STATE_SNAPSHOT, AgentEventType.STATE_PATCH,
             )
-            if ev.event.type != AgentEventType.TURN_END and not registration_snapshot:
+            if ev.event.type != AgentEventType.TURN_END and not registration:
                 return False
-            try:
-                status = await self.get_status()
-            except Exception:  # noqa: BLE001 — workflow gone (e.g. failed after an errored turn)
-                return True
-            # Caught up when this terminal event is the last thing the agent published and it
-            # is idle. An activity-published event has no seq and is never the last word.
-            return (
-                not status.turn_active
+            status = await self._status_for_read()
+            while (
+                status is not None
+                and status.stream_pending
+                and not status.turn_active
                 and not status.pending_turns
-                and ev.seq is not None
-                and ev.seq >= status.last_event_seq
+                and status.close_reason is None
+            ):
+                # The Store can expose the final record before its append acknowledgment arrives.
+                await asyncio.sleep(0.05)
+                status = await self._status_for_read()
+            if status is None:
+                return False
+            if status.turn_active or status.pending_turns or status.close_reason is not None:
+                return False
+            if registration:
+                # Setup can publish state patches after the registration snapshots.
+                return await reader.at_head(point.cursor)
+            return (
+                ev.turn_number >= status.current_turn and await reader.at_head(point.cursor)
             )
 
         events = self._follow_tree(
-            place=place,
+            reader=reader,
             resume=resume,
             skip_until_turn_id=None,
             should_stop=should_stop,
@@ -768,133 +637,38 @@ class AgentClient:
             async for ev, point in events:
                 yield on_item(ev, point)
 
-    async def _at_head(self, place: AgentStream | None, cursor: str) -> bool:
-        """Whether the agent wrote nothing past ``cursor``."""
-        if not cursor:
-            return False
-        if place is None:
-            head = await WorkflowStreamClient.create(self._temporal, self._workflow_id).get_offset()
-            return head <= int(cursor)
-        from temporal_agent_harness.harness import contrib_stream
-
-        offset = contrib_stream.parse_cursor(cursor)
-        newest = await contrib_stream.newest_offset(self._temporal, place)
-        return newest is None or (offset is not None and newest <= offset)
-
-    async def _check_cursor(self, place: AgentStream | None, cursor: str) -> None:
-        """Raise ``TurnCursorError`` if ``cursor`` is not a position on the agent's stream."""
-        if place is None:
-            if cursor and not cursor.isdigit():
-                raise TurnCursorError(f"not a Workflow Streams offset: {cursor!r}")
-            return
-        from temporal_agent_harness.harness import contrib_stream
-
+    async def _status_for_read(self) -> AgentStatus | None:
         try:
-            await contrib_stream.check_turn_cursor(self._temporal, place, cursor)
-        except contrib_stream.TurnCursorError as e:
-            raise TurnCursorError(str(e)) from e
+            return await self._temporal.get_workflow_handle(self._workflow_id).query(
+                AGENT_STATUS_QUERY,
+                result_type=AgentStatus,
+                rpc_timeout=timedelta(seconds=1),
+            )
+        except (RPCError, WorkflowQueryFailedError):
+            # Store reads can continue while the Worker cannot answer queries.
+            return None
+
+    async def get_stream_location(self) -> AgentStream:
+        return await declared_stream(self._temporal, self._workflow_id)
 
     async def _follow_tree(
         self,
         *,
-        place: AgentStream | None,
+        reader: StreamReader,
         resume: ResumePoint,
         skip_until_turn_id: str | None,
         should_stop: _ShouldStop,
         live: bool,
         stall_grace_seconds: float,
     ) -> AsyncGenerator[tuple[AgentEvent, ResumePoint], None]:
-        """Yield ``(event, resume point)`` for this agent and every subagent below it.
-
-        ``place`` is where the agent publishes, ``None`` for Workflow Streams. A skip to
-        ``skip_until_turn_id``'s ``turn_started`` is a quiescent start: nothing of that turn
-        comes before it. ``should_stop`` ends the read after the event it returns True for.
-        """
-        if place is None:
-            items = self._merged(
-                resume=resume,
-                skip_until_turn_id=skip_until_turn_id,
-                live=live,
-                stall_grace_seconds=stall_grace_seconds,
-            )
-        else:
-            items = self._shared(place=place, resume=resume, skip_until_turn_id=skip_until_turn_id)
-        async with contextlib.aclosing(items):
-            async for ev, point, own in items:
-                yield ev, point
-                if await should_stop(own, ev):
-                    return
-
-    async def _merged(
-        self,
-        *,
-        resume: ResumePoint,
-        skip_until_turn_id: str | None,
-        live: bool,
-        stall_grace_seconds: float,
-    ) -> AsyncGenerator[tuple[AgentEvent, ResumePoint, bool], None]:
-        """The Workflow Streams read: the client-side merge of each agent's own stream."""
-        policy = select_live if live else select_replay
-        # The merge calls ``select`` just before it yields each event, so ``picked`` holds that
-        # event's cursor and tells whether the event is the root agent's own.
-        picked: list[Cursor] = []
-
-        def select(candidates: list[Cursor]) -> Cursor:
-            cursor = policy(candidates)
-            picked[:] = [cursor]
-            return cursor
-
-        async def never(cursor: Cursor, ev: AgentEvent) -> bool:
-            return False
-
-        merged = merge_stream(
-            client=self._temporal,
-            root_workflow_id=self._workflow_id,
-            root_from_offset=int(resume.cursor or 0),
+        events = reader.events(
+            resume=resume,
             skip_until_turn_id=skip_until_turn_id,
-            select=select,
-            should_stop=never,
+            live=live,
             stall_grace_seconds=stall_grace_seconds,
         )
-        point = resume
-        async with contextlib.aclosing(merged):
-            async for ev, resume_offset in merged:
-                # A give-up marker comes before any pick, and it is about a subagent.
-                own = (
-                    bool(picked)
-                    and not picked[0].is_child
-                    and ev.event.type != AgentEventType.SUBAGENT_STREAM_UNAVAILABLE
-                )
-                point = point.advance(cursor=str(resume_offset), seq=ev.seq if own else None)
-                yield ev, point, own
-
-    async def _shared(
-        self, *, place: AgentStream, resume: ResumePoint, skip_until_turn_id: str | None
-    ) -> AsyncGenerator[tuple[AgentEvent, ResumePoint, bool], None]:
-        """The ``ContribStream`` read: the tree's one Stream, in its own order."""
-        from temporal_agent_harness.harness import contrib_stream
-
-        items = contrib_stream.read_turn_events(
-            self._temporal, place, workflow_id=self._workflow_id, after=resume.cursor, subtree=True
-        )
-        point = resume
-        skipping = skip_until_turn_id is not None
-        try:
-            async with contextlib.aclosing(items):
-                async for item in items:
-                    ev = item.event
-                    if skipping:
-                        if not (
-                            item.own
-                            and ev.turn_id == skip_until_turn_id
-                            and ev.event.type == AgentEventType.TURN_STARTED
-                        ):
-                            point = point.advance(cursor=item.cursor, seq=None)
-                            continue
-                        skipping = False
-                    point = point.advance(
-                        cursor=item.cursor, seq=ev.seq if item.own else None, offset=item.offset
-                    )
-                    yield ev, point, item.own
-        except contrib_stream.TurnCursorError as e:
-            raise TurnCursorError(str(e)) from e
+        async with contextlib.aclosing(events):
+            async for ev, point, own in events:
+                yield ev, point
+                if await should_stop(own, ev, point):
+                    return

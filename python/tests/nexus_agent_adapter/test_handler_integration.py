@@ -11,11 +11,14 @@ import asyncio
 import uuid
 from collections.abc import AsyncGenerator
 
+import pytest
 import pytest_asyncio
 from pydantic import BaseModel
 from temporalio import workflow
 from temporalio.api.enums.v1 import EventType
 from temporalio.contrib.pydantic import pydantic_data_converter
+from temporalio.contrib.workflow_streams import WorkflowStream
+from temporalio.exceptions import NexusOperationError
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Worker
 
@@ -26,11 +29,14 @@ with workflow.unsafe.imports_passed_through():
     from temporalio.api.common.v1 import Payload
 
 from temporal_agent_harness.harness import AgentWorkflowRunner, agent
+from temporal_agent_harness.harness.agent_client import AgentClient
 from temporal_agent_harness.harness.agent_protocol import (
     AGENT_ID_LENGTH,
+    AGENT_STREAM_MEMO,
     AgentConfig,
     MidTurn,
     ToolApprovalPolicy,
+    WorkflowStreamsLocation,
 )
 from temporal_agent_harness.nexus_agent_adapter.generated import (
     AgentService as AgentServiceDefinition,
@@ -38,6 +44,7 @@ from temporal_agent_harness.nexus_agent_adapter.generated import (
 from temporal_agent_harness.nexus_agent_adapter.generated import (
     ApproveToolCallInput,
     PollMessagesInput,
+    PollMessagesOutput,
     QuerySessionInput,
     SendAgentMessageInput,
     SendAgentMessageInputPayload,
@@ -80,7 +87,7 @@ class ProbeAgent:
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=agent_stream(),
+            stream_default=agent_stream(),
             approval_policy_default=ToolApprovalPolicy.dangerously_skip_all(),
         )
 
@@ -125,14 +132,18 @@ class CallerWorkflow:
             ),
         )
         cursor, polls = send_out.stream_head_offset, 0
+        stream_cursor = send_out.stream_cursor
         while True:
             polls += 1
             poll_out = await client.execute_operation(
                 AgentServiceDefinition.poll_messages,
-                PollMessagesInput(session_id=input.session_id, cursor=cursor),
+                PollMessagesInput(
+                    session_id=input.session_id, cursor=cursor, stream_cursor=stream_cursor
+                ),
             )
             assert not poll_out.closed
             cursor = poll_out.next_offset
+            stream_cursor = poll_out.next_cursor
             for item in poll_out.items:
                 envelope = _decode_event(item.data)
                 if (
@@ -156,7 +167,9 @@ async def env() -> AsyncGenerator[WorkflowEnvironment, None]:
     await env.shutdown()
 
 
-async def test_poll_messages_delivers_the_reply_via_async_callback(env: WorkflowEnvironment) -> None:
+async def test_poll_messages_delivers_the_reply_via_async_callback(
+    env: WorkflowEnvironment,
+) -> None:
     client = env.client
     endpoint_name = f"agent-endpoint-{uuid.uuid4()}"
     agent_task_queue = f"agent-{uuid.uuid4()}"
@@ -171,18 +184,22 @@ async def test_poll_messages_delivers_the_reply_via_async_callback(env: Workflow
         workflow_id_prefix="probe-",
     )
 
-    async with Worker(
-        client,
-        task_queue=agent_task_queue,
-        workflows=[ProbeAgent],
-    ), Worker(
-        client,
-        task_queue=nexus_task_queue,
-        nexus_service_handlers=[AgentServiceHandler(client, config)],
-    ), Worker(
-        client,
-        task_queue=caller_task_queue,
-        workflows=[CallerWorkflow],
+    async with (
+        Worker(
+            client,
+            task_queue=agent_task_queue,
+            workflows=[ProbeAgent],
+        ),
+        Worker(
+            client,
+            task_queue=nexus_task_queue,
+            nexus_service_handlers=[AgentServiceHandler(client, config)],
+        ),
+        Worker(
+            client,
+            task_queue=caller_task_queue,
+            workflows=[CallerWorkflow],
+        ),
     ):
         session_id = str(uuid.uuid4())
         handle = await client.start_workflow(
@@ -249,10 +266,9 @@ async def test_send_agent_message_survives_handler_worker_restart(
     )
     session_id = str(uuid.uuid4())
 
-    async with Worker(
-        client, task_queue=agent_task_queue, workflows=[ProbeAgent]
-    ), Worker(
-        client, task_queue=caller_task_queue, workflows=[SendOnlyCallerWorkflow]
+    async with (
+        Worker(client, task_queue=agent_task_queue, workflows=[ProbeAgent]),
+        Worker(client, task_queue=caller_task_queue, workflows=[SendOnlyCallerWorkflow]),
     ):
         handler_worker_0 = Worker(
             client,
@@ -282,9 +298,7 @@ async def test_send_agent_message_survives_handler_worker_restart(
                 task_queue=caller_task_queue,
             )
             result_2 = await asyncio.wait_for(handle_2.result(), _RESULT_TIMEOUT_SECONDS)
-        assert result_2.turn_number == 2, (
-            "turn counter must advance after a handler worker restart"
-        )
+        assert result_2.turn_number == 2, "turn counter must advance after a handler worker restart"
 
 
 class PollOnlyOutput(BaseModel):
@@ -312,9 +326,15 @@ class PollOnlyCallerWorkflow:
 
 @workflow.defn
 class ImmediatelyDoneWorkflow:
+    @workflow.init
+    def __init__(self) -> None:
+        self._stream = WorkflowStream()
+
     @workflow.run
     async def run(self) -> None:
-        return None
+        workflow.upsert_memo(
+            {AGENT_STREAM_MEMO: WorkflowStreamsLocation(agent_id="done").model_dump()}
+        )
 
 
 async def test_poll_messages_closed_when_workflow_already_completed(
@@ -335,18 +355,22 @@ async def test_poll_messages_closed_when_workflow_already_completed(
         workflow_id_prefix="done-",
     )
 
-    async with Worker(
-        client,
-        task_queue=completed_task_queue,
-        workflows=[ImmediatelyDoneWorkflow],
-    ), Worker(
-        client,
-        task_queue=nexus_task_queue,
-        nexus_service_handlers=[AgentServiceHandler(client, config)],
-    ), Worker(
-        client,
-        task_queue=caller_task_queue,
-        workflows=[PollOnlyCallerWorkflow],
+    async with (
+        Worker(
+            client,
+            task_queue=completed_task_queue,
+            workflows=[ImmediatelyDoneWorkflow],
+        ),
+        Worker(
+            client,
+            task_queue=nexus_task_queue,
+            nexus_service_handlers=[AgentServiceHandler(client, config)],
+        ),
+        Worker(
+            client,
+            task_queue=caller_task_queue,
+            workflows=[PollOnlyCallerWorkflow],
+        ),
     ):
         session_id = str(uuid.uuid4())
         workflow_id = "done-" + session_id
@@ -390,7 +414,7 @@ class GatedProbeAgent:
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=agent_stream(),
+            stream_default=agent_stream(),
             approval_policy_default=ToolApprovalPolicy.always_require_human_approval(),
         )
 
@@ -456,9 +480,7 @@ class FullSurfaceCallerWorkflow:
 
         approve_out = await client.execute_operation(
             AgentServiceDefinition.approve_tool_call,
-            ApproveToolCallInput(
-                session_id=input.session_id, tool_id=tool_id, approved=True
-            ),
+            ApproveToolCallInput(session_id=input.session_id, tool_id=tool_id, approved=True),
         )
 
         poll_out = await client.execute_operation(
@@ -466,6 +488,7 @@ class FullSurfaceCallerWorkflow:
             PollMessagesInput(
                 session_id=input.session_id,
                 cursor=send_out.stream_head_offset or 0,
+                stream_cursor=send_out.stream_cursor,
             ),
         )
 
@@ -506,7 +529,7 @@ class MalformedInputCallerWorkflow:
             await client.execute_operation(
                 "SendAgentMessage", {"msgType": "ask", "payload": {"text": "hi"}}
             )
-        except Exception as e:
+        except NexusOperationError as e:
             chain = [f"{type(e).__name__}: {e}"]
             # Protobuf singular message fields are never None when unset (they return
             # an empty message), so walk with HasField instead of an is-None check.
@@ -517,9 +540,7 @@ class MalformedInputCallerWorkflow:
                 # A payload validation failure lists its violations in its details.
                 for detail in failure.application_failure_info.details.payloads:
                     chain.append(f"detail: {detail.data.decode()}")
-            return MalformedCallOutput(
-                error_type=type(e).__name__, error_message=" | ".join(chain)
-            )
+            return MalformedCallOutput(error_type=type(e).__name__, error_message=" | ".join(chain))
         raise AssertionError("malformed input should not have succeeded")
 
 
@@ -544,14 +565,17 @@ async def test_send_agent_message_rejects_malformed_input(
         workflow_id_prefix="probe-",
     )
 
-    async with Worker(
-        client,
-        task_queue=nexus_task_queue,
-        nexus_service_handlers=[AgentServiceHandler(client, config)],
-    ), Worker(
-        client,
-        task_queue=caller_task_queue,
-        workflows=[MalformedInputCallerWorkflow],
+    async with (
+        Worker(
+            client,
+            task_queue=nexus_task_queue,
+            nexus_service_handlers=[AgentServiceHandler(client, config)],
+        ),
+        Worker(
+            client,
+            task_queue=caller_task_queue,
+            workflows=[MalformedInputCallerWorkflow],
+        ),
     ):
         session_id = str(uuid.uuid4())
         handle = await client.start_workflow(
@@ -582,18 +606,22 @@ async def test_full_operation_surface(env: WorkflowEnvironment) -> None:
         workflow_id_prefix="gated-probe-",
     )
 
-    async with Worker(
-        client,
-        task_queue=agent_task_queue,
-        workflows=[GatedProbeAgent],
-    ), Worker(
-        client,
-        task_queue=nexus_task_queue,
-        nexus_service_handlers=[AgentServiceHandler(client, config)],
-    ), Worker(
-        client,
-        task_queue=caller_task_queue,
-        workflows=[FullSurfaceCallerWorkflow],
+    async with (
+        Worker(
+            client,
+            task_queue=agent_task_queue,
+            workflows=[GatedProbeAgent],
+        ),
+        Worker(
+            client,
+            task_queue=nexus_task_queue,
+            nexus_service_handlers=[AgentServiceHandler(client, config)],
+        ),
+        Worker(
+            client,
+            task_queue=caller_task_queue,
+            workflows=[FullSurfaceCallerWorkflow],
+        ),
     ):
         session_id = str(uuid.uuid4())
         handle = await client.start_workflow(
@@ -634,7 +662,7 @@ class GreetingProbeAgent:
         self._prefix = data.prefix
         self._runner = AgentWorkflowRunner(
             config,
-            stream=agent_stream(),
+            stream_default=agent_stream(),
             approval_policy_default=ToolApprovalPolicy.dangerously_skip_all(),
         )
 
@@ -685,14 +713,14 @@ async def test_send_agent_message_starts_the_agent_with_start_config_and_data(
         workflow_id_prefix="greeting-probe-",
     )
 
-    async with Worker(
-        client, task_queue=agent_task_queue, workflows=[GreetingProbeAgent]
-    ), Worker(
-        client,
-        task_queue=nexus_task_queue,
-        nexus_service_handlers=[AgentServiceHandler(client, config)],
-    ), Worker(
-        client, task_queue=caller_task_queue, workflows=[StartDataCallerWorkflow]
+    async with (
+        Worker(client, task_queue=agent_task_queue, workflows=[GreetingProbeAgent]),
+        Worker(
+            client,
+            task_queue=nexus_task_queue,
+            nexus_service_handlers=[AgentServiceHandler(client, config)],
+        ),
+        Worker(client, task_queue=caller_task_queue, workflows=[StartDataCallerWorkflow]),
     ):
         session_id = str(uuid.uuid4())
         handle = await client.start_workflow(
@@ -715,3 +743,41 @@ async def test_send_agent_message_starts_the_agent_with_start_config_and_data(
         assert start_config.close_after_idle is not None
         assert start_config.close_after_idle.total_seconds() == 30
         assert start_data == Greeting(prefix="hello, ")
+
+
+@pytest.mark.skipif(STORE is None, reason="Brook reads stored events without an agent Worker")
+async def test_brook_poll_reads_after_the_agent_worker_stops(env: WorkflowEnvironment):
+    client = env.client
+    queue = f"stored-probe-{uuid.uuid4()}"
+    session_id = str(uuid.uuid4())
+    agent_client = AgentClient(client, f"probe-{session_id}")
+    async with Worker(client, task_queue=queue, workflows=[ProbeAgent]):
+        await agent_client.start_and_submit_message(
+            "ask",
+            {"text": "saved"},
+            workflow_name="ProbeAgent",
+            task_queue=queue,
+            start_config=AgentConfig(),
+        )
+        handle = client.get_workflow_handle(agent_client.workflow_id)
+        await handle.signal("close")
+        await handle.result()
+
+    handler = AgentServiceHandler(
+        client,
+        Config(agent_task_queue=queue, workflow_name="ProbeAgent", workflow_id_prefix="probe-"),
+    )
+    result = await handler.poll_messages(
+        None, None, PollMessagesInput(session_id=session_id, cursor=0)
+    )
+    assert isinstance(result.value, PollMessagesOutput)
+    assert not result.value.closed
+    events = [_decode_event(item.data) for item in result.value.items]
+    assert any(event["event"].get("output") == {"text": "echo: saved"} for event in events)
+    tail = await handler.poll_messages(
+        None,
+        None,
+        PollMessagesInput(session_id=session_id, cursor=0, stream_cursor=result.value.next_cursor),
+    )
+    assert isinstance(tail.value, PollMessagesOutput)
+    assert tail.value.closed and not tail.value.items

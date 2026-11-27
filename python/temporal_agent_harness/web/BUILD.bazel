@@ -37,6 +37,7 @@ py_library(
         ":temporal_ui",
         "//python/temporal_agent_harness:plugin",
         "//python/temporal_agent_harness/harness:agent_client",
+        "//python/temporal_agent_harness/harness:stream_reader",
         "//python/temporal_agent_harness/harness/agent_protocol:__init__",
         "//python/temporal_agent_harness/ui:__init__",
         "//python/temporal_agent_harness/utils:large_payload",

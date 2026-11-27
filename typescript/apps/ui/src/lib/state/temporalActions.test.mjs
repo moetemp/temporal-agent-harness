@@ -43,9 +43,14 @@ const messageSent = (workflowId, subagentId, turn) =>
   rootFrame("subagent_message_sent", {
     workflow_id: workflowId,
     subagent_id: subagentId,
-    subagent_turn: turn,
+    dispatch_id: `dispatch-${turn}`,
     replay: false
   });
+
+const messageDelivered = (subagentId, turn) => rootFrame("subagent_message_delivered", {
+  agent_id: subagentId, turn_number: turn, subagent_turn: turn,
+  dispatch_id: `dispatch-${turn}`,
+});
 
 /**
  * A controller over a recording API. `streamFor(workflowId, call)` yields an
@@ -155,10 +160,11 @@ describe("Temporal actions the console spends", () => {
     await storeRun([]);
     const { controller, calls } = boot({
       reply: { disposition: "joined", turn_number: 3 },
-      streamFor: (id) => (id === parent.workflow_id ? [messageSent("wf-kid", "kid", 3)] : [])
+      streamFor: (id) => id === parent.workflow_id
+        ? [messageSent("wf-kid", "kid", 3), messageDelivered("kid", 3)] : []
     });
     void controller.initialize();
-    await waitFor("the parent's bracket", () => controller.frames.length === 1);
+    await waitFor("the child's delivery", () => controller.frames.length === 2);
 
     await controller.sendMessage({ text: "and also" }, "wf-kid");
     await sleep(20);
@@ -175,10 +181,11 @@ describe("Temporal actions the console spends", () => {
     await storeRun([]);
     const { controller, calls } = boot({
       reply: { disposition: "opened", turn_number: 4 },
-      streamFor: (id) => (id === parent.workflow_id ? [messageSent("wf-kid", "kid", 3)] : [])
+      streamFor: (id) => id === parent.workflow_id
+        ? [messageSent("wf-kid", "kid", 3), messageDelivered("kid", 3)] : []
     });
     void controller.initialize();
-    await waitFor("the parent's bracket", () => controller.frames.length === 1);
+    await waitFor("the child's delivery", () => controller.frames.length === 2);
 
     await controller.sendMessage({ text: "a turn of its own" }, "wf-kid");
     await waitFor("the subagent's attach", () => calls.attach.some((c) => c.workflowId === "wf-kid"));

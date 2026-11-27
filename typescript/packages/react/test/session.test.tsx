@@ -76,8 +76,7 @@ function frame(event: string, data: Record<string, unknown>, env: { agent_id?: s
       turn_number: 1,
       message_id: env.message_id ?? null,
       timestamp: ++offset,
-      seq: null,
-      resume: `${offset}@c${offset}`,
+      resume: `workflow_streams@${offset}`,
       ...data
     }
   } as unknown as AgentSseFrame;
@@ -238,8 +237,10 @@ describe("useAgentSession", () => {
       [
         frame("message_accepted", { handler: "ask", payload: {}, disposition: "opened" }, root),
         frame("subagent_message_sent", {
-          subagent_id: "root.s1", agent_key: "helper", workflow_id: "wf-s1", handler: "ask", subagent_turn: 1, from_offset: 0
+          subagent_id: "root.s1", agent_key: "helper", workflow_id: "wf-s1",
+          handler: "ask", dispatch_id: "dispatch", from_offset: 0
         }, root),
+        frame("subagent_message_delivered", { dispatch_id: "dispatch", subagent_turn: 1 }, child),
         frame("message_accepted", { handler: "ask", payload: {}, disposition: "opened" }, child),
         frame("tool_approval_requested", { tool_id: "gate", tool_name: "rm", tool_input: { path: "/" } }, child),
         frame("callback_requested", { tool_id: "c1", tool_name: "read_file", tool_input: {}, output_schema: {} }, root),

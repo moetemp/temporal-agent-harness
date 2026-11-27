@@ -407,6 +407,7 @@ _ID_FIELDS = {
     "subagent_id": "agent",
     "turn_id": "turn",
     "message_id": "message",
+    "dispatch_id": "dispatch",
     "workflow_id": "workflow",
     "evaluation_id": "evaluation",
     "steering_id": "steering",

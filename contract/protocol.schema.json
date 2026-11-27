@@ -88,13 +88,13 @@
       "$ref": "#/$defs/SubagentMessageSent"
     },
     {
+      "$ref": "#/$defs/SubagentMessageDelivered"
+    },
+    {
       "$ref": "#/$defs/SubagentReplyReceived"
     },
     {
       "$ref": "#/$defs/SubagentStreamUnavailable"
-    },
-    {
-      "$ref": "#/$defs/AttemptSuperseded"
     },
     {
       "$ref": "#/$defs/ReplyDelta"
@@ -170,25 +170,11 @@
           "title": "Timestamp",
           "type": "number"
         },
-        "seq": {
-          "anyOf": [
-            {
-              "type": "integer"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "The publishing agent's own count of the events it published from workflow code, from 1. ``None`` for an event that an activity published. A client compares it with ``AgentStatus.last_event_seq`` to know it has caught up.",
-          "title": "Seq"
-        },
         "event": {
           "description": "The wrapped stream-event payload — a discriminated union over ``type`` that Temporal's Pydantic converter reconstructs to the concrete payload subtype on read.",
           "discriminator": {
             "mapping": {
               "agent_closed": "#/$defs/AgentClosed",
-              "attempt_superseded": "#/$defs/AttemptSuperseded",
               "auto_approval_evaluation_ended": "#/$defs/AutoApprovalEvaluationEnded",
               "auto_approval_evaluation_error": "#/$defs/AutoApprovalEvaluationError",
               "auto_approval_evaluation_started": "#/$defs/AutoApprovalEvaluationStarted",
@@ -207,6 +193,7 @@
               "steering_claimed": "#/$defs/SteeringClaimed",
               "steering_dropped": "#/$defs/SteeringDropped",
               "steering_enqueued": "#/$defs/SteeringEnqueued",
+              "subagent_message_delivered": "#/$defs/SubagentMessageDelivered",
               "subagent_message_sent": "#/$defs/SubagentMessageSent",
               "subagent_reply_received": "#/$defs/SubagentReplyReceived",
               "subagent_started": "#/$defs/SubagentStarted",
@@ -312,13 +299,13 @@
               "$ref": "#/$defs/SubagentMessageSent"
             },
             {
+              "$ref": "#/$defs/SubagentMessageDelivered"
+            },
+            {
               "$ref": "#/$defs/SubagentReplyReceived"
             },
             {
               "$ref": "#/$defs/SubagentStreamUnavailable"
-            },
-            {
-              "$ref": "#/$defs/AttemptSuperseded"
             },
             {
               "$ref": "#/$defs/ReplyDelta"
@@ -345,7 +332,6 @@
         "turn_number",
         "message_id",
         "timestamp",
-        "seq",
         "event"
       ],
       "title": "AgentEvent",
@@ -422,31 +408,6 @@
         "value"
       ],
       "title": "AgentStateSnapshot",
-      "type": "object"
-    },
-    "AttemptSuperseded": {
-      "description": "Records of a failed attempt that a consumer must drop.\n\nAn activity that streams half an answer and then fails leaves those records in the Stream.\nIts retry calls the model again and writes other words. A Workflow Task that fails after\nits Local Activities wrote leaves records too. The store can't remove them, so the reader\ntells the consumer which ones they are. The envelope gives the agent that wrote them.",
-      "properties": {
-        "type": {
-          "const": "attempt_superseded",
-          "default": "attempt_superseded",
-          "title": "Type",
-          "type": "string"
-        },
-        "withdrawn_offsets": {
-          "description": "The Stream offsets of the withdrawn records, in order, as opaque strings. A read that resumes from a cursor also lists the ones that an earlier read gave in the same turn.",
-          "items": {
-            "type": "string"
-          },
-          "title": "Withdrawn Offsets",
-          "type": "array"
-        }
-      },
-      "required": [
-        "type",
-        "withdrawn_offsets"
-      ],
-      "title": "AttemptSuperseded",
       "type": "object"
     },
     "AutoApprovalEvaluationEnded": {
@@ -1092,6 +1053,32 @@
       "title": "SteeringEnqueued",
       "type": "object"
     },
+    "SubagentMessageDelivered": {
+      "description": "The child admitted this dispatch. The envelope identifies its message and turn.",
+      "properties": {
+        "type": {
+          "const": "subagent_message_delivered",
+          "default": "subagent_message_delivered",
+          "title": "Type",
+          "type": "string"
+        },
+        "dispatch_id": {
+          "title": "Dispatch Id",
+          "type": "string"
+        },
+        "subagent_turn": {
+          "title": "Subagent Turn",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "type",
+        "dispatch_id",
+        "subagent_turn"
+      ],
+      "title": "SubagentMessageDelivered",
+      "type": "object"
+    },
     "SubagentMessageSent": {
       "description": "This agent dispatched one message (a turn) to a subagent it is driving.",
       "properties": {
@@ -1121,10 +1108,10 @@
           "title": "Handler",
           "type": "string"
         },
-        "subagent_turn": {
-          "description": "The turn number ON THE SUBAGENT that this dispatch starts — distinct from the enclosing AgentEvent's `turn_number`, which is THIS agent's (the parent's) turn. Several dispatches in one parent turn share that envelope turn_number but get distinct subagent_turn values; pairs with the turn_number on the subagent's OWN stream events.",
-          "title": "Subagent Turn",
-          "type": "integer"
+        "dispatch_id": {
+          "description": "The parent's id for this dispatch.",
+          "title": "Dispatch Id",
+          "type": "string"
         },
         "from_offset": {
           "default": 0,
@@ -1139,14 +1126,14 @@
         "agent_key",
         "workflow_id",
         "handler",
-        "subagent_turn",
+        "dispatch_id",
         "from_offset"
       ],
       "title": "SubagentMessageSent",
       "type": "object"
     },
     "SubagentReplyReceived": {
-      "description": "This agent received a subagent's reply for one turn it dispatched.\n\nThe CLOSE marker of the ``[subagent_message_sent … subagent_reply_received]`` bracket\n(mirrors :class:`SubagentMessageSent`'s correlation fields), published in-workflow by the\nparent's ``run_subagent_turn`` once the activity returns and the agent (workflow) actually\nholds the reply — for EVERY accepted child turn (``outcome`` distinguishes success from an\naccepted-but-errored turn, which still emitted its own ``turn_end``), but never for a\npre-acceptance rejection. Carries no reply payload (that rides the child's own\n``message_handler_end`` event + the send-tool's ``tool_end``); it is a thin\nclose/correlation signal a stream-merge uses to order a subagent's whole turn ahead of\nthe parent observing its reply.",
+      "description": "The parent received a reply or a failure for its dispatch.",
       "properties": {
         "type": {
           "const": "subagent_reply_received",
@@ -1174,13 +1161,23 @@
           "title": "Handler",
           "type": "string"
         },
+        "dispatch_id": {
+          "title": "Dispatch Id",
+          "type": "string"
+        },
         "subagent_turn": {
-          "description": "The turn number ON THE SUBAGENT this reply closes — pairs with the opening SubagentMessageSent's subagent_turn, NOT the enclosing envelope's (parent's) turn_number.",
-          "title": "Subagent Turn",
-          "type": "integer"
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The accepted turn, if known.",
+          "title": "Subagent Turn"
         },
         "outcome": {
-          "description": "'ok' if the child turn produced a reply; 'error' if it was accepted but then errored / produced no reply (it still emitted its own turn_end, so the bracket closes either way). Never published for a pre-acceptance rejection.",
           "enum": [
             "ok",
             "error"
@@ -1195,6 +1192,7 @@
         "agent_key",
         "workflow_id",
         "handler",
+        "dispatch_id",
         "subagent_turn",
         "outcome"
       ],

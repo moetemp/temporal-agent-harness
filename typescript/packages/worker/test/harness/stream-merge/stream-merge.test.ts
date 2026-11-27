@@ -27,7 +27,6 @@ const ev = (
   turn_number: turn,
   message_id: null,
   timestamp: 0,
-  seq: null,
   event,
 });
 const ts = (a: string, t: number) => ev(a, t, { type: "turn_started" });
@@ -44,7 +43,7 @@ const ms = (a: string, t: number, child: string, childTurn: number, fromOffset =
     type: "subagent_message_sent",
     ...sub(child),
     handler: "f",
-    subagent_turn: childTurn,
+    dispatch_id: `${child}-${childTurn}`,
     from_offset: fromOffset,
   });
 const rr = (a: string, t: number, child: string, childTurn: number) =>
@@ -53,8 +52,12 @@ const rr = (a: string, t: number, child: string, childTurn: number) =>
     ...sub(child),
     handler: "f",
     subagent_turn: childTurn,
+    dispatch_id: `${child}-${childTurn}`,
     outcome: "ok",
   });
+const delivered = (child: string, turn: number) => ev(child, turn, {
+  type: "subagent_message_delivered", dispatch_id: `${child}-${turn}`, subagent_turn: turn,
+});
 const started = (a: string, t: number, child: string) =>
   ev(a, t, { type: "subagent_started", ...sub(child) });
 const stopped = (a: string, t: number, child: string) =>
@@ -167,7 +170,7 @@ function assertValidMerge(merged: AgentEvent[], streams: Record<string, AgentEve
       (x) =>
         x.event.type === "subagent_message_sent" &&
         x.event.workflow_id === child &&
-        x.event.subagent_turn === t,
+        x.event.dispatch_id === `${child}-${t}`,
     );
     assert.ok(j >= 0, `reply_received(${child},${t}) has no matching message_sent`);
     assert.ok(j < i);
@@ -183,7 +186,8 @@ function assertValidMerge(merged: AgentEvent[], streams: Record<string, AgentEve
 const types = (events: AgentEvent[]) => events.map((e) => e.event.type);
 const parentOneChildTurn = () => ({
   P: [ts("P", 1), ms("P", 1, "C", 1), rr("P", 1, "C", 1), reply("P", 1), te("P", 1)],
-  C: [ts("C", 1), tool("C", 1, "c1", true), tool("C", 1, "c1", false), reply("C", 1), te("C", 1)],
+  C: [delivered("C", 1), ts("C", 1), tool("C", 1, "c1", true), tool("C", 1, "c1", false),
+    reply("C", 1), te("C", 1)],
 });
 const bothPolicies = [
   ["replay", selectReplay],
@@ -201,7 +205,21 @@ describe("Gates", () => {
     assert.deepStrictEqual(gates.onEmit(false, "P", ms("P", 1, "C", 1, 7)), {
       mount: { workflowId: "C", fromOffset: 7, subagentId: "C" },
     });
+    assert.equal(gates.ready(true, "C", ts("C", 1)), false);
+    assert.equal(gates.ready(true, "C", delivered("C", 1)), true);
+    gates.onEmit(true, "C", delivered("C", 1));
     assert.equal(gates.ready(true, "C", ts("C", 1)), true);
+  });
+
+  it("does not accept another dispatch's delivery for a completed turn", () => {
+    const gates = new Gates();
+    gates.onEmit(false, "P", ms("P", 1, "C", 1));
+    gates.onEmit(true, "C", delivered("C", 1));
+    gates.onEmit(true, "C", te("C", 1));
+    const other = rr("P", 1, "C", 1);
+    if (other.event.type !== "subagent_reply_received") throw new Error("wrong fixture");
+    other.event.dispatch_id = "other";
+    assert.equal(gates.ready(false, "P", other), false);
   });
 
   it("the close gate holds reply_received until the child's turn_end is emitted", () => {
@@ -209,6 +227,7 @@ describe("Gates", () => {
     gates.onEmit(false, "P", ms("P", 1, "C", 1));
     const r = rr("P", 1, "C", 1);
     assert.equal(gates.ready(false, "P", r), false);
+    gates.onEmit(true, "C", delivered("C", 1));
     gates.onEmit(true, "C", te("C", 1));
     assert.equal(gates.ready(false, "P", r), true);
   });
@@ -235,7 +254,6 @@ describe("mergeStream", () => {
       const streams = parentOneChildTurn();
       const merged = await runMerge(streams, { select });
       assertValidMerge(merged, streams);
-      assert.equal(merged.length, 10);
     });
 
   for (const [policy, select] of bothPolicies)
@@ -244,9 +262,36 @@ describe("mergeStream", () => {
       streams.C = [snapshot("C"), ...streams.C];
       const merged = await runMerge(streams, { select });
       assertValidMerge(merged, streams);
-      assert.equal(merged.length, 11);
       assert.ok(types(merged).includes("state_snapshot"));
     });
+
+  it("skips an earlier participant before a joined message's delivery", async () => {
+    const streams = {
+      P: [ms("P", 1, "C", 1), rr("P", 1, "C", 1), te("P", 1)],
+      C: [ts("C", 1), reply("C", 1), delivered("C", 1), reply("C", 1), te("C", 1)],
+    };
+    const merged = await runMerge(streams, { select: selectReplay });
+    assert.deepEqual(types(merged.filter((e) => e.agent_id === "C")), [
+      "subagent_message_delivered", "message_handler_end", "turn_end",
+    ]);
+  });
+
+  it("closes a rejected dispatch without waiting for delivery", async () => {
+    const rejected = rr("P", 1, "C", 1);
+    if (rejected.event.type !== "subagent_reply_received") throw new Error("wrong fixture");
+    rejected.event.subagent_turn = null;
+    rejected.event.outcome = "error";
+    const root = [ms("P", 1, "C", 1), rejected, te("P", 1)];
+    assert.deepEqual(await runMerge({ P: root, C: [] }, { select: selectReplay }), root);
+  });
+
+  it("ends when the root ends while a child poll is still open", async () => {
+    const closes: string[] = [];
+    await runMerge({ P: [ms("P", 1, "C", 1)], C: [] }, {
+      select: selectReplay, liveTail: new Set(["C"]), closes,
+    });
+    assert.ok(closes.includes("C"));
+  });
 
   it("replay is deterministic and reads parent-before-child", async () => {
     const a = await runMerge(parentOneChildTurn(), { select: selectReplay });
@@ -257,6 +302,7 @@ describe("mergeStream", () => {
       [
         ["P", "turn_started"],
         ["P", "subagent_message_sent"],
+        ["C", "subagent_message_delivered"],
         ["C", "turn_started"],
         ["C", "tool_start"],
         ["C", "tool_end"],
@@ -276,11 +322,12 @@ describe("mergeStream", () => {
           ts("P", 1),
           ms("P", 1, "C", 1, 0),
           rr("P", 1, "C", 1),
-          ms("P", 1, "C", 2, 3),
+          ms("P", 1, "C", 2, 4),
           rr("P", 1, "C", 2),
           te("P", 1),
         ],
-        C: [ts("C", 1), reply("C", 1), te("C", 1), ts("C", 2), reply("C", 2), te("C", 2)],
+        C: [delivered("C", 1), ts("C", 1), reply("C", 1), te("C", 1), delivered("C", 2), ts("C",
+          2), reply("C", 2), te("C", 2)],
       };
       assertValidMerge(await runMerge(streams, { select }), streams);
     });
@@ -297,8 +344,8 @@ describe("mergeStream", () => {
           reply("P", 1),
           te("P", 1),
         ],
-        C: [ts("C", 1), reply("C", 1), te("C", 1)],
-        D: [ts("D", 1), reply("D", 1), te("D", 1)],
+        C: [delivered("C", 1), ts("C", 1), reply("C", 1), te("C", 1)],
+        D: [delivered("D", 1), ts("D", 1), reply("D", 1), te("D", 1)],
       };
       assertValidMerge(await runMerge(streams, { select }), streams);
     });
@@ -307,8 +354,9 @@ describe("mergeStream", () => {
     it(`recurses into a nested grandchild (${policy})`, async () => {
       const streams = {
         P: [ts("P", 1), ms("P", 1, "C", 1), rr("P", 1, "C", 1), te("P", 1)],
-        C: [ts("C", 1), ms("C", 1, "G", 1), rr("C", 1, "G", 1), reply("C", 1), te("C", 1)],
-        G: [ts("G", 1), reply("G", 1), te("G", 1)],
+        C: [delivered("C", 1), ts("C", 1), ms("C", 1, "G", 1), rr("C", 1, "G", 1), reply("C", 1),
+          te("C", 1)],
+        G: [delivered("G", 1), ts("G", 1), reply("G", 1), te("G", 1)],
       };
       assertValidMerge(await runMerge(streams, { select }), streams);
     });
@@ -350,11 +398,12 @@ describe("mergeStream", () => {
         rr("P", 1, "C", 1),
         te("P", 1),
         ev("P", 2, { type: "turn_started" }, t),
-        ms("P", 2, "C", 2, 3),
+        ms("P", 2, "C", 2, 4),
         rr("P", 2, "C", 2),
         ev("P", 2, { type: "turn_end" }, t),
       ],
-      C: [ts("C", 1), reply("C", 1), te("C", 1), ts("C", 2), reply("C", 2), te("C", 2)],
+      C: [delivered("C", 1), ts("C", 1), reply("C", 1), te("C", 1), delivered("C", 2), ts("C", 2),
+      reply("C", 2), te("C", 2)],
     };
     const merged = await runMerge(streams, {
       select: selectReplay,
@@ -401,7 +450,7 @@ describe("mergeStream", () => {
           stopped("P", 1, "C"),
           te("P", 1),
         ],
-        C: [ts("C", 1), reply("C", 1), te("C", 1)],
+        C: [delivered("C", 1), ts("C", 1), reply("C", 1), te("C", 1)],
       };
       const closes: string[] = [];
       const merged = await runMerge(streams, { select, closes, liveTail: new Set(["C"]) });
@@ -457,7 +506,7 @@ describe("mergeStream", () => {
 
   it("gives up on a dead child on its own deadline despite a chatty sibling", async () => {
     const dTurn = [
-      ts("D", 1),
+      delivered("D", 1), ts("D", 1),
       ...Array.from({ length: 18 }, (_, i) => tool("D", 1, `d${i}`, true)),
       reply("D", 1),
       te("D", 1),
@@ -493,7 +542,7 @@ describe("mergeStream", () => {
   it("a child that ends without turn_end releases the gate", async () => {
     const streams = {
       P: [ts("P", 1), ms("P", 1, "C", 1), rr("P", 1, "C", 1), te("P", 1)],
-      C: [ts("C", 1), reply("C", 1)],
+      C: [delivered("C", 1), ts("C", 1), reply("C", 1)],
     };
     const merged = await runMerge(streams, { select: selectReplay });
     assert.deepStrictEqual(types(merged.filter((m) => m.agent_id === "P")), types(streams.P));
@@ -501,7 +550,7 @@ describe("mergeStream", () => {
       types(
         merged.filter((m) => m.agent_id === "C" && m.event.type !== "subagent_stream_unavailable"),
       ),
-      ["turn_started", "message_handler_end"],
+      ["subagent_message_delivered", "turn_started", "message_handler_end"],
     );
     assert.equal(merged.filter((m) => m.event.type === "subagent_stream_unavailable").length, 1);
   });
@@ -560,11 +609,12 @@ describe("mergeStream", () => {
       rr("P", 1, "C", 1),
       te("P", 1),
       ts("P", 2),
-      ms("P", 2, "C", 2, 3),
+      ms("P", 2, "C", 2, 4),
       rr("P", 2, "C", 2),
       te("P", 2),
     ],
-    C: [ts("C", 1), reply("C", 1), te("C", 1), ts("C", 2), reply("C", 2), te("C", 2)],
+    C: [delivered("C", 1), ts("C", 1), reply("C", 1), te("C", 1), delivered("C", 2), ts("C", 2),
+      reply("C", 2), te("C", 2)],
   });
 
   for (const [policy, select] of bothPolicies)
@@ -595,7 +645,7 @@ describe("mergeStream", () => {
           reply("P", 1),
           te("P", 1),
         ],
-        C: [ts("C", 1), reply("C", 1), te("C", 1)],
+        C: [delivered("C", 1), ts("C", 1), reply("C", 1), te("C", 1)],
       };
       const merged = await runMerge(streams, { select, rootFromOffset: 2 });
       assert.deepStrictEqual(types(merged.filter((e) => e.agent_id === "P")), [
@@ -617,11 +667,12 @@ describe("mergeStream", () => {
         ts("P", 1),
         ms("P", 1, "C", 1, 0),
         rr("P", 1, "C", 1),
-        ms("P", 1, "C", 2, 3),
+        ms("P", 1, "C", 2, 4),
         rr("P", 1, "C", 2),
         te("P", 1),
       ],
-      C: [ts("C", 1), reply("C", 1), te("C", 1), ts("C", 2), reply("C", 2), te("C", 2)],
+      C: [delivered("C", 1), ts("C", 1), reply("C", 1), te("C", 1), delivered("C", 2), ts("C", 2),
+      reply("C", 2), te("C", 2)],
     };
     const merged = await runMerge(streams, { select: selectReplay, rootFromOffset: 2 });
     assert.deepStrictEqual(

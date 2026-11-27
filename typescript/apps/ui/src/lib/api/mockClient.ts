@@ -172,7 +172,6 @@ export class MockAgentApi implements AgentApi {
       current_turn: 0,
       turn_active: false,
       turn_participants: 0,
-      last_event_seq: 0,
       pending_turns: [],
       pending_approvals: [],
       subagents: [],
@@ -206,8 +205,7 @@ export class MockAgentApi implements AgentApi {
       await new Promise<void>((resolve) => signal?.addEventListener("abort", () => resolve(), { once: true }));
       return;
     }
-    /* The point is opaque, so resuming means finding the frame that has it and starting after
-       that one. An unknown point replays from the beginning, like an empty one on the server. */
+    // The mock must not depend on the format of a resume point.
     const answered = this.#answers.findIndex((item) => item.data.resume === resume);
     const seen = stream.findIndex((item) => item.data.resume === resume);
     const start = answered !== -1 ? stream.length : seen + 1;

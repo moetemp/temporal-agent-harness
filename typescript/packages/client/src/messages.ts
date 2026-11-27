@@ -159,7 +159,8 @@ export interface SubagentPart {
   agentKey: string;
   workflowId: string;
   handler: string;
-  subagentTurn: number;
+  subagentTurn: number | null;
+  dispatchId: string;
   /** `unavailable`: the subagent's own events could not be read; its reply may still arrive. */
   status: "running" | "ok" | "error" | "unavailable";
   /** The message the subagent ran for this turn, in its own agent view, once it has arrived. */

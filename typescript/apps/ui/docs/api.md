@@ -112,8 +112,6 @@ type AgentStatusResponse = {
   pending_turns: PendingTurn[]
   // Messages running inside the open turn — more than one when `accept` handlers joined it.
   turn_participants: number
-  // The `seq` of the newest event the agent published from workflow code.
-  last_event_seq: number
   pending_approvals: PendingApproval[]
   approval_policy: ToolApprovalPolicy
   has_auto_approval_evaluator: boolean
@@ -315,7 +313,7 @@ and never compares two. On Workflow Streams several subagent frames may have the
 
 A point the server has no position for, such as one from before a store switch, gets a
 `400` with `error` `invalid_resume_point`. The client then attaches again with an empty
-`resume`. `from_offset=N` is read as the Workflow Streams point at root offset `N`.
+`resume`. A point for another transport is rejected.
 
 ## Error Responses
 
@@ -362,19 +360,14 @@ For normal agent events, `data` is a flat object containing:
   message. **Group by this, not by `turn_id`:** a turn is refcounted, so several messages can
   publish under one `turn_id` and keying on the turn merges concurrent participants together.
 - `timestamp` epoch seconds
-- `seq`, the agent's own count of the events it published from workflow code, or `null` for an
-  event an activity published. A client that has seen the `seq` of
-  `GET /api/status`'s `last_event_seq` while the agent is idle has caught up.
 - `resume`, the opaque point the client passes back as `resume`. A frame with no point to give
   leaves it out.
-- `event_offset`, the event's own offset as an opaque hex string, on a `ContribStream` agent only.
-  An `attempt_superseded` event lists the offsets of the events to drop, and has none of its own.
 
 Example:
 
 ```txt
 event: reply_delta
-data: {"type":"reply_delta","agent_id":"root","turn_id":"t1","turn_number":1,"timestamp":1710000001,"seq":2,"resume":"2@2","text":"Hi"}
+data: {"type":"reply_delta","agent_id":"root","turn_id":"t1","turn_number":1,"timestamp":1710000001,"resume":"workflow_streams@2","text":"Hi"}
 
 ```
 
@@ -525,8 +518,13 @@ subagent_message_sent: {
   agent_key: string
   workflow_id: string
   handler: string
-  subagent_turn: number
+  dispatch_id: string
   from_offset: number
+}
+
+subagent_message_delivered: {
+  dispatch_id: string
+  subagent_turn: number
 }
 
 subagent_reply_received: {
@@ -534,7 +532,8 @@ subagent_reply_received: {
   agent_key: string
   workflow_id: string
   handler: string
-  subagent_turn: number
+  dispatch_id: string
+  subagent_turn: number | null
   outcome: "ok" | "error"
 }
 
@@ -548,12 +547,6 @@ subagent_stream_unavailable: {
   subagent_id: string
   workflow_id: string
   reason: string
-}
-
-// Only on ContribStream. A failed attempt's events were withdrawn. Drop the frames whose
-// `event_offset` is in the list, of any agent, since offsets are unique in one Stream.
-attempt_superseded: {
-  withdrawn_offsets: string[]
 }
 
 reply_delta: {
@@ -595,22 +588,22 @@ A basic text turn can be mocked as:
 
 ```txt
 event: message_accepted
-data: {"type":"message_accepted","agent_id":"root","turn_id":"t1","turn_number":1,"message_id":"m1","timestamp":1710000000,"seq":1,"resume":"1@1","handler":"ask","payload":{"text":"hello"},"disposition":"opened"}
+data: {"type":"message_accepted","agent_id":"root","turn_id":"t1","turn_number":1,"message_id":"m1","timestamp":1710000000,"resume":"workflow_streams@1","handler":"ask","payload":{"text":"hello"},"disposition":"opened"}
 
 event: turn_started
-data: {"type":"turn_started","agent_id":"root","turn_id":"t1","turn_number":1,"message_id":null,"timestamp":1710000000,"seq":2,"resume":"2@2"}
+data: {"type":"turn_started","agent_id":"root","turn_id":"t1","turn_number":1,"message_id":null,"timestamp":1710000000,"resume":"workflow_streams@2"}
 
 event: message_handler_start
-data: {"type":"message_handler_start","agent_id":"root","turn_id":"t1","turn_number":1,"message_id":"m1","timestamp":1710000000,"seq":3,"resume":"3@3"}
+data: {"type":"message_handler_start","agent_id":"root","turn_id":"t1","turn_number":1,"message_id":"m1","timestamp":1710000000,"resume":"workflow_streams@3"}
 
 event: reply_delta
-data: {"type":"reply_delta","agent_id":"root","turn_id":"t1","turn_number":1,"message_id":"m1","timestamp":1710000001,"seq":4,"resume":"4@4","text":"Hi"}
+data: {"type":"reply_delta","agent_id":"root","turn_id":"t1","turn_number":1,"message_id":"m1","timestamp":1710000001,"resume":"workflow_streams@4","text":"Hi"}
 
 event: message_handler_end
-data: {"type":"message_handler_end","agent_id":"root","turn_id":"t1","turn_number":1,"message_id":"m1","timestamp":1710000002,"seq":5,"resume":"5@5","output":{"text":"Hi there."}}
+data: {"type":"message_handler_end","agent_id":"root","turn_id":"t1","turn_number":1,"message_id":"m1","timestamp":1710000002,"resume":"workflow_streams@5","output":{"text":"Hi there."}}
 
 event: turn_end
-data: {"type":"turn_end","agent_id":"root","turn_id":"t1","turn_number":1,"message_id":null,"timestamp":1710000003,"seq":6,"resume":"6@6"}
+data: {"type":"turn_end","agent_id":"root","turn_id":"t1","turn_number":1,"message_id":null,"timestamp":1710000003,"resume":"workflow_streams@6"}
 
 ```
 

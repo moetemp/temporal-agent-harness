@@ -304,31 +304,13 @@ class AgentEventType(StrEnum):
     See :class:`SubagentStopped`."""
 
     SUBAGENT_MESSAGE_SENT = "subagent_message_sent"
-    """This agent sent a message (one turn) to a downstream subagent it is driving.
-    Published whenever the agent communicates with a subagent, naming the target subagent
-    (``subagent_id`` / ``workflow_id``), the ``handler`` the message is addressed to, and the
-    ``subagent_turn`` it starts (the turn number on the SUBAGENT — distinct from this event's
-    envelope ``turn_number``, which is the parent's turn) — so a consumer can correlate it with
-    the matching turn on the subagent's OWN stream (mounted via the SUBAGENT_STARTED
-    ``workflow_id``). Analogous to
-    SUBAGENT_STARTED, but for a single message rather than the subagent's lifecycle. The
-    subagent's reply is NOT mirrored onto this stream (stream isolation).
-    See :class:`SubagentMessageSent`."""
+    """The parent dispatched a message to a subagent."""
+
+    SUBAGENT_MESSAGE_DELIVERED = "subagent_message_delivered"
+    """The child admitted a dispatch to the turn named by its envelope."""
 
     SUBAGENT_REPLY_RECEIVED = "subagent_reply_received"
-    """This agent received a subagent's reply for one turn it dispatched — the CLOSE marker of
-    the ``[subagent_message_sent … subagent_reply_received]`` bracket that
-    ``SUBAGENT_MESSAGE_SENT`` opens. Carries the same correlation fields (``subagent_id`` /
-    ``agent_key`` / ``workflow_id`` / ``handler`` / ``subagent_turn``) plus an ``outcome``
-    (``ok``/``error``). Published IN-WORKFLOW by the parent's ``run_subagent_turn`` once the
-    activity returns — i.e. once the AGENT (workflow) actually has the reply in hand — and
-    published for EVERY accepted child turn (including an accepted-but-errored one, which still
-    emitted its own ``turn_end``), but NEVER for a pre-acceptance rejection (no child turn ran,
-    so no bracket to close). The reply *payload* is not carried here (it rides the child's own
-    ``message_handler_end`` event and the send-tool's ``tool_end``); this is a thin
-    close/correlation marker.
-    A client merging the parent + subagent streams uses it to guarantee a subagent's whole turn
-    is ordered before the reply is observed on the parent. See :class:`SubagentReplyReceived`."""
+    """The parent received a result or rejection for its dispatch."""
 
     SUBAGENT_STREAM_UNAVAILABLE = "subagent_stream_unavailable"
     """A client merging the parent + subagent streams could NOT obtain a subagent's events, so it
@@ -344,14 +326,6 @@ class AgentEventType(StrEnum):
     missing. The merge does NOT retry — recovery is a fresh ``attach`` (a full page refresh in a
     UI). A drill-in UI keys off the carried ``subagent_id`` to mark that subagent's view degraded.
     See :class:`SubagentStreamUnavailable`."""
-
-    ATTEMPT_SUPERSEDED = "attempt_superseded"
-    """A failed attempt's records are withdrawn, so a consumer drops the ones it rendered.
-
-    Never published by a workflow. The ``ContribStream`` reader synthesizes it before the first
-    Record of a later attempt that supersedes Records the read gave. Workflow Streams never gives
-    one.
-    See :class:`AttemptSuperseded`."""
 
     REPLY_DELTA = "reply_delta"
     """An incremental text chunk (word/token) of the agent's reply. See
@@ -898,12 +872,7 @@ class SubagentMessageSent(StreamEvent[Literal[AgentEventType.SUBAGENT_MESSAGE_SE
         "subagent (the send_agent_message envelope 'type' — which of the subagent's accepted "
         "messages it is)."
     )
-    subagent_turn: int = Field(
-        description="The turn number ON THE SUBAGENT that this dispatch starts — distinct from "
-        "the enclosing AgentEvent's `turn_number`, which is THIS agent's (the parent's) turn. "
-        "Several dispatches in one parent turn share that envelope turn_number but get distinct "
-        "subagent_turn values; pairs with the turn_number on the subagent's OWN stream events."
-    )
+    dispatch_id: str = Field(description="The parent's id for this dispatch.")
     from_offset: int = Field(
         default=0,
         description="The offset in the SUBAGENT's OWN stream at which this turn's events begin "
@@ -916,21 +885,18 @@ class SubagentMessageSent(StreamEvent[Literal[AgentEventType.SUBAGENT_MESSAGE_SE
     )
 
 
-class SubagentReplyReceived(
-    StreamEvent[Literal[AgentEventType.SUBAGENT_REPLY_RECEIVED]]
-):
-    """This agent received a subagent's reply for one turn it dispatched.
+class SubagentMessageDelivered(StreamEvent[Literal[AgentEventType.SUBAGENT_MESSAGE_DELIVERED]]):
+    """The child admitted this dispatch. The envelope identifies its message and turn."""
 
-    The CLOSE marker of the ``[subagent_message_sent … subagent_reply_received]`` bracket
-    (mirrors :class:`SubagentMessageSent`'s correlation fields), published in-workflow by the
-    parent's ``run_subagent_turn`` once the activity returns and the agent (workflow) actually
-    holds the reply — for EVERY accepted child turn (``outcome`` distinguishes success from an
-    accepted-but-errored turn, which still emitted its own ``turn_end``), but never for a
-    pre-acceptance rejection. Carries no reply payload (that rides the child's own
-    ``message_handler_end`` event + the send-tool's ``tool_end``); it is a thin
-    close/correlation signal a stream-merge uses to order a subagent's whole turn ahead of
-    the parent observing its reply.
-    """
+    type: Literal[AgentEventType.SUBAGENT_MESSAGE_DELIVERED] = (
+        AgentEventType.SUBAGENT_MESSAGE_DELIVERED
+    )
+    dispatch_id: str
+    subagent_turn: int
+
+
+class SubagentReplyReceived(StreamEvent[Literal[AgentEventType.SUBAGENT_REPLY_RECEIVED]]):
+    """The parent received a reply or a failure for its dispatch."""
 
     type: Literal[AgentEventType.SUBAGENT_REPLY_RECEIVED] = (
         AgentEventType.SUBAGENT_REPLY_RECEIVED
@@ -949,15 +915,9 @@ class SubagentReplyReceived(
         description="The handler this reply answers (the same send_agent_message envelope "
         "'type' as the opening SubagentMessageSent)."
     )
-    subagent_turn: int = Field(
-        description="The turn number ON THE SUBAGENT this reply closes — pairs with the opening "
-        "SubagentMessageSent's subagent_turn, NOT the enclosing envelope's (parent's) turn_number."
-    )
-    outcome: Literal["ok", "error"] = Field(
-        description="'ok' if the child turn produced a reply; 'error' if it was accepted but then "
-        "errored / produced no reply (it still emitted its own turn_end, so the bracket closes "
-        "either way). Never published for a pre-acceptance rejection."
-    )
+    dispatch_id: str
+    subagent_turn: int | None = Field(description="The accepted turn, if known.")
+    outcome: Literal["ok", "error"]
 
 
 class SubagentStreamUnavailable(StreamEvent[Literal[AgentEventType.SUBAGENT_STREAM_UNAVAILABLE]]):
@@ -986,23 +946,6 @@ class SubagentStreamUnavailable(StreamEvent[Literal[AgentEventType.SUBAGENT_STRE
         default="",
         description="A short, human-facing note on why the subagent's events were unavailable "
         "(e.g. the child workflow has completed and its stream isn't yet replayable).",
-    )
-
-
-class AttemptSuperseded(StreamEvent[Literal[AgentEventType.ATTEMPT_SUPERSEDED]]):
-    """Records of a failed attempt that a consumer must drop.
-
-    An activity that streams half an answer and then fails leaves those records in the Stream.
-    Its retry calls the model again and writes other words. A Workflow Task that fails after
-    its Local Activities wrote leaves records too. The store can't remove them, so the reader
-    tells the consumer which ones they are. The envelope gives the agent that wrote them.
-    """
-
-    type: Literal[AgentEventType.ATTEMPT_SUPERSEDED] = AgentEventType.ATTEMPT_SUPERSEDED
-    withdrawn_offsets: list[str] = Field(
-        description="The Stream offsets of the withdrawn records, in order, as opaque strings. "
-        "A read that resumes from a cursor also lists the ones that an earlier read gave in the "
-        "same turn."
     )
 
 
@@ -1217,9 +1160,9 @@ AgentStreamItem = Annotated[
     | SubagentStarted
     | SubagentStopped
     | SubagentMessageSent
+    | SubagentMessageDelivered
     | SubagentReplyReceived
     | SubagentStreamUnavailable
-    | AttemptSuperseded
     | ReplyDelta
     | ThoughtSummaryDelta
     | TextAnnotationDelta
@@ -1279,12 +1222,6 @@ class AgentEvent(BaseModel):
     )
     timestamp: float = Field(
         description="When the harness published this envelope (epoch seconds)."
-    )
-    seq: int | None = Field(
-        default=None,
-        description="The publishing agent's own count of the events it published from workflow "
-        "code, from 1. ``None`` for an event that an activity published. A client compares it "
-        "with ``AgentStatus.last_event_seq`` to know it has caught up.",
     )
     event: AgentStreamItem = Field(
         description="The wrapped stream-event payload — a discriminated union over ``type`` that "

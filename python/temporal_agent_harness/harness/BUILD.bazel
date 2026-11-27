@@ -31,10 +31,9 @@ py_library(
     imports = ["../.."],
     visibility = ["//:__subpackages__"],
     deps = [
-        ":contrib_stream",
+        ":stream_reader",
         "//python/temporal_agent_harness/harness/agent_protocol:__init__",
         "//python/temporal_agent_harness/harness/stream_merge:__init__",
-        "//python/temporal_agent_harness/harness/stream_merge:cursor",
         "@pypi//pydantic",
         "@pypi//temporalio",
     ],
@@ -86,7 +85,10 @@ py_library(
     srcs = ["stream_context.py"],
     imports = ["../.."],
     visibility = ["//:__subpackages__"],
-    deps = ["@pypi//pydantic"],
+    deps = [
+        "//python/temporal_agent_harness/harness/agent_protocol:__init__",
+        "@pypi//pydantic",
+    ],
 )
 
 py_library(
@@ -95,10 +97,7 @@ py_library(
     imports = ["../.."],
     visibility = ["//:__subpackages__"],
     deps = [
-        ":agent_client",
-        ":agent_workflow",
         "//python/temporal_agent_harness/harness/agent_protocol:__init__",
-        "@pypi//pydantic",
         "@pypi//temporalio",
     ],
 )
@@ -134,5 +133,19 @@ py_library(
     srcs = ["_contrib_stream_parts.py"],
     imports = ["../.."],
     visibility = ["//python:__subpackages__"],
-    deps = ["@pypi//temporalio"],
+)
+
+py_library(
+    name = "stream_reader",
+    srcs = ["stream_reader.py"],
+    imports = ["../.."],
+    visibility = ["//python:__subpackages__"],
+    deps = [
+        ":contrib_stream",
+        "//python/temporal_agent_harness/harness/agent_protocol:__init__",
+        "//python/temporal_agent_harness/harness/stream_merge:__init__",
+        "//python/temporal_agent_harness/harness/stream_merge:cursor",
+        "@pypi//pydantic",
+        "@pypi//temporalio",
+    ],
 )

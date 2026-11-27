@@ -490,7 +490,7 @@ class JevApprovalProbeAgent:
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=agent_stream(),
+            stream_default=agent_stream(),
             approval_policy_default=ToolApprovalPolicy.auto_mode(),
             auto_approval_criteria_default=_PROBE_CRITERIA,
             auto_mode_evaluator=jev_evaluator(),

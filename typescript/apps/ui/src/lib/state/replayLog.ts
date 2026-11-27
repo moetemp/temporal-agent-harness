@@ -597,7 +597,7 @@ function rowFromFrame(
       actor: "subagent",
       tone: "tool",
       label: "Subagent message sent",
-      body: `${frame.data.handler} → turn ${frame.data.subagent_turn}`,
+      body: `${frame.data.handler} sent`,
       detail: `${frame.data.agent_key} · ${frame.data.subagent_id}`,
       status: "dispatched"
     };
@@ -609,7 +609,7 @@ function rowFromFrame(
       actor: "subagent",
       tone: frame.data.outcome === "ok" ? "done" : "error",
       label: "Subagent reply received",
-      body: `${frame.data.handler} → turn ${frame.data.subagent_turn}`,
+      body: `${frame.data.handler} sent`,
       detail: `${frame.data.agent_key} · ${frame.data.subagent_id}`,
       status: frame.data.outcome
     };

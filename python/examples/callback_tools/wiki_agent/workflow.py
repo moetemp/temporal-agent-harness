@@ -22,7 +22,6 @@ import json
 from datetime import timedelta
 
 from temporalio import workflow
-from temporalio.contrib.workflow_streams import WorkflowStream
 from temporalio.workflow import ActivityConfig
 
 with workflow.unsafe.imports_passed_through():
@@ -45,7 +44,7 @@ with workflow.unsafe.imports_passed_through():
         TextReply,
         ToolApprovalPolicy,
     )
-    from temporal_agent_harness.harness.agent_workflow import AgentWorkflowRunner
+    from temporal_agent_harness.harness.agent_workflow import AgentWorkflowRunner, WorkflowStreams
 
     from examples.callback_tools.wiki_agent.tools import WIKI_TOOLS
 
@@ -85,7 +84,7 @@ class WikiAgentWorkflow:
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=WorkflowStream(),
+            stream_default=WorkflowStreams(),
             # The tools run on the user's own machine — the human attached in the terminal IS the
             # one executing each call — so a separate human-approval gate would be redundant here.
             # Skip approvals by default; a caller can still tighten this per session via

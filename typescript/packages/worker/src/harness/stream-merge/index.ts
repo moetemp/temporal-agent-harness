@@ -191,6 +191,8 @@ export class Cursor {
 
 export class Gates {
   readonly opened = new Set<string>();
+  readonly dispatched = new Map<string, string>();
+  readonly delivered = new Map<string, string>();
   readonly childTurnEnded = new Set<string>();
   readonly gone = new Set<string>();
 
@@ -199,16 +201,20 @@ export class Gates {
   }
 
   ready(isChild: boolean, sourceWorkflowId: string, ev: AgentEvent): boolean {
+    const e = ev.event;
+    if (isChild && e.type === "subagent_message_delivered") {
+      return this.dispatched.get(e.dispatch_id) === sourceWorkflowId;
+    }
     if (
       isChild &&
       ev.turn_number !== 0 &&
       !this.opened.has(Gates.key(sourceWorkflowId, ev.turn_number))
     )
       return false;
-    const e = ev.event;
-    if (e.type === "subagent_reply_received") {
+    if (e.type === "subagent_reply_received" && e.subagent_turn !== null) {
       if (
-        !this.childTurnEnded.has(Gates.key(e.workflow_id, e.subagent_turn)) &&
+        (!this.childTurnEnded.has(Gates.key(e.workflow_id, e.subagent_turn)) ||
+          this.delivered.get(e.dispatch_id) !== Gates.key(e.workflow_id, e.subagent_turn)) &&
         !this.gone.has(e.workflow_id)
       )
         return false;
@@ -226,10 +232,22 @@ export class Gates {
     | null {
     const e = ev.event;
     if (e.type === "subagent_message_sent") {
-      this.opened.add(Gates.key(e.workflow_id, e.subagent_turn));
+      this.dispatched.set(e.dispatch_id, e.workflow_id);
       return {
         mount: { workflowId: e.workflow_id, fromOffset: e.from_offset, subagentId: e.subagent_id },
       };
+    }
+    if (isChild && e.type === "subagent_message_delivered") {
+      const key = Gates.key(sourceWorkflowId, e.subagent_turn);
+      this.opened.add(key);
+      this.delivered.set(e.dispatch_id, key);
+    }
+    if (e.type === "subagent_reply_received") {
+      this.dispatched.delete(e.dispatch_id);
+      if (e.subagent_turn === null &&
+          ![...this.dispatched.values()].includes(e.workflow_id)) {
+        return { unmount: e.workflow_id };
+      }
     }
     if (e.type === "subagent_stopped") return { unmount: e.workflow_id };
     if (isChild && e.type === "turn_end")
@@ -295,6 +313,11 @@ export async function* mergeStream(options: {
     cur.close();
   };
   const abandonedATurn = (workflowId: string) => {
+    for (const [dispatch, target] of gates.dispatched) {
+      if (target === workflowId && !gates.childTurnEnded.has(gates.delivered.get(dispatch) ?? "")) {
+        return true;
+      }
+    }
     for (const key of gates.opened) {
       if (key.startsWith(`${workflowId}\u0000`) && !gates.childTurnEnded.has(key)) return true;
     }
@@ -302,7 +325,11 @@ export async function* mergeStream(options: {
   };
   const giveUp = (workflowId: string) => {
     stallDeadlines.delete(workflowId);
-    if (!gates.gone.has(workflowId) && abandonedATurn(workflowId)) {
+    const rejected = [...cursors.values()].some(({ head }) =>
+      head?.event.type === "subagent_reply_received" &&
+      head.event.workflow_id === workflowId && head.event.subagent_turn === null,
+    );
+    if (!gates.gone.has(workflowId) && !rejected && abandonedATurn(workflowId)) {
       const subagentId = subagentIds.get(workflowId) ?? workflowId;
       pendingMarkers.push({
         agent_id: subagentId,
@@ -310,7 +337,6 @@ export async function* mergeStream(options: {
         turn_number: 0,
         message_id: null,
         timestamp: 0,
-        seq: null,
         event: {
           type: "subagent_stream_unavailable",
           subagent_id: subagentId,
@@ -322,6 +348,9 @@ export async function* mergeStream(options: {
       });
     }
     gates.gone.add(workflowId);
+    for (const [dispatch, target] of gates.dispatched) {
+      if (target === workflowId) gates.dispatched.delete(dispatch);
+    }
     unmount(workflowId);
   };
   const stuckCloseGateChildren = () => {
@@ -346,6 +375,17 @@ export async function* mergeStream(options: {
       for (const c of cursors.values())
         if (c.head === null && !c.exhausted && c.pull === null) c.start();
 
+      // A joined message's delivery can follow events from an earlier participant.
+      for (const cursor of cursors.values()) {
+        const event = cursor.head;
+        if (cursor.isChild && event && event.turn_number !== 0 &&
+            event.event.type !== "subagent_message_delivered" &&
+            !gates.opened.has(Gates.key(cursor.workflowId, event.turn_number))) {
+          cursor.head = null;
+          cursor.pull = null;
+          cursor.start();
+        }
+      }
       const candidates = [...cursors.values()].filter(
         (c) => c.head !== null && gates.ready(c.isChild, c.workflowId, c.head),
       );
@@ -368,6 +408,8 @@ export async function* mergeStream(options: {
         continue;
       }
 
+      const root = cursors.get(options.rootWorkflowId);
+      if (root?.exhausted && root.head === null) return;
       const stuck = stuckCloseGateChildren();
       for (const wf of stuck)
         if (!stallDeadlines.has(wf)) stallDeadlines.set(wf, Date.now() + graceMs);

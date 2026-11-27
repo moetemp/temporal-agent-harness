@@ -55,7 +55,6 @@ from temporal_agent_harness.harness.agent_protocol import (
     MessageContext,
     MessageDisposition,
     MessageHandlerEnd,
-    MessageResult,
     MidTurn,
     SubagentReplyReceived,
     TextMessage,
@@ -156,7 +155,7 @@ class TypedProbeAgent:
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=agent_stream(),
+            stream_default=agent_stream(),
             approval_policy_default=ToolApprovalPolicy.dangerously_skip_all(),
         )
         self._seen: list[str] = []
@@ -193,7 +192,7 @@ class NoEvaluatorProbeAgent:
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=agent_stream(),
+            stream_default=agent_stream(),
             approval_policy_default=ToolApprovalPolicy.allow_tools(["get_order"]),
         )
         self._seen: list[str] = []
@@ -226,7 +225,7 @@ class MidTurnProbeAgent:
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=agent_stream(),
+            stream_default=agent_stream(),
             approval_policy_default=ToolApprovalPolicy.dangerously_skip_all(),
         )
         self._released: set[str] = set()
@@ -286,7 +285,7 @@ class LifecycleProbeAgent:
     def __init__(self, config: AgentConfig, data: TripData | None = None) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=agent_stream(),
+            stream_default=agent_stream(),
             approval_policy_default=ToolApprovalPolicy.dangerously_skip_all(),
         )
         self._data = data
@@ -893,11 +892,10 @@ def test_approval_policy_default_is_required():
     is a call-site TypeError, with no runtime ``build()`` check to forget. The author must make a
     deliberate safe-by-default approval choice."""
     stream = MagicMock()
-    stream.topic.return_value = MagicMock()
     with pytest.raises(TypeError):
         AgentWorkflowRunner(  # type: ignore[call-arg]  — missing approval_policy_default
             AgentConfig(),
-            stream=stream,
+            stream_default=stream,
         )
 
 
@@ -1499,10 +1497,10 @@ def test_errored_subagent_turn_closes_bracket_on_actual_accepted_turn(offline_bu
     accepted = runner._accepted_turn_from_error(err)
     assert accepted == 7
     runner._publish_subagent_reply_received(
-        inst, "run_script", accepted, outcome="error"
+        inst, "run_script", "dispatch-1", accepted, outcome="error"
     )
 
-    published = [c.args[0] for c in runner._sink._events.publish.call_args_list]
+    published = [c.args[0] for c in runner._sink.publish.call_args_list]
     replies = [e for e in published if isinstance(e.event, SubagentReplyReceived)]
     assert len(replies) == 1
     rr = replies[0].event
@@ -1512,23 +1510,42 @@ def test_errored_subagent_turn_closes_bracket_on_actual_accepted_turn(offline_bu
     assert rr.subagent_id == "aaaaaa-bbbbbb"
 
 
-def test_continue_as_new_passes_on_the_results_no_one_read(offline_build):
+def test_teardown_in_another_runs_activation_skips_the_write(
+    offline_build, monkeypatch, caplog
+):
     runner = offline_build(AgentConfig())
-    done = MessageResult(message_id="m1", turn_id="t1", turn_number=1, output={"text": "x"})
-    runner._message_results.update({"m1": done, "m2": None})
+    runner._run_id = "evicted-run"
+    info = type("Info", (), {"run_id": "evicted-run"})()
+    monkeypatch.setattr(workflow, "in_workflow", lambda: True)
+    monkeypatch.setattr(workflow, "info", lambda: info)
 
-    config = runner.continue_as_new_config(AgentConfig())
+    class Park:
+        def __await__(self):
+            yield
 
-    assert config.unclaimed_results == [done]
-    assert offline_build(config)._message_results == {"m1": done}
+    async def parked_handler(*args, **kwargs):
+        try:
+            await Park()
+        finally:
+            runner._pub("turn-1", 1, MessageHandlerEnd(output={}))
+            raise RuntimeError("handler cleanup failed")
 
+    monkeypatch.setattr(runner, "_dispatch_turn", parked_handler)
+    admitted = _Admission(AgentMessage(type="ask", payload={}), "turn-1", 1, "msg-1")
+    runner._status.enqueue_message(admitted)
+    runner._status.open_next_turn()
+    call = runner._run_participant(object(), admitted, joined=False)
+    contextvars.copy_context().run(call.send, None)
+    runner._sink.publish.reset_mock()
 
-def test_await_message_for_a_message_it_has_no_result_for_fails_at_once(offline_build):
-    runner = offline_build(AgentConfig())
+    info.run_id = "active-run"
+    with caplog.at_level("DEBUG"), pytest.raises(RuntimeError, match="handler cleanup failed"):
+        call.close()
 
-    with pytest.raises(ApplicationError) as excinfo:
-        asyncio.run(runner._handle_await_message("m1"))
-    assert excinfo.value.type == "UnknownMessage"
+    runner._sink.publish.assert_not_called()
+    assert not runner._status.turn_active
+    assert "message_handler_end" in caplog.text and "participant error" in caplog.text
+    assert "evicted-run" in caplog.text
 
 
 def test_accepted_turn_from_error_raises_when_detail_absent():
@@ -1559,10 +1576,9 @@ def offline_build(monkeypatch):
 
     def build(config: AgentConfig):
         stream = MagicMock()
-        stream.topic.return_value = MagicMock()
         return AgentWorkflowRunner(
             config,
-            stream=stream,
+            stream_default=stream,
             approval_policy_default=ToolApprovalPolicy.dangerously_skip_all(),
         )
 
@@ -1588,10 +1604,9 @@ def offline_build_policy(monkeypatch):
         auto_approval_criteria=None,
     ):
         stream = MagicMock()
-        stream.topic.return_value = MagicMock()
         return AgentWorkflowRunner(
             config,
-            stream=stream,
+            stream_default=stream,
             approval_policy_default=default,
             auto_approval_criteria_default=auto_approval_criteria,
             auto_mode_evaluator=auto_mode_evaluator,

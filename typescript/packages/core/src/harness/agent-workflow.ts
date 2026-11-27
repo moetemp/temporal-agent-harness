@@ -24,11 +24,15 @@ import {
   startChild,
   uuid4,
   ActivityFailure,
+  upsertMemo,
 } from "@temporalio/workflow";
 import { msToNumber } from "@temporalio/common/lib/time.js";
 import { WorkflowStream, type WorkflowTopicHandle } from "@temporalio/workflow-streams/workflow";
 import {
   AGENT_ID_LENGTH,
+  AGENT_STREAM_MEMO,
+  SEND_SUBAGENT_MESSAGE_UPDATE,
+  SubagentDispatchSchema,
   AGENT_INTERFACE_QUERY,
   AGENT_STATUS_QUERY,
   APPROVAL_SHORT_ID_LENGTH,
@@ -63,6 +67,8 @@ import {
   type CallbackResult,
   type CallbackResultAck,
   type MessageContext,
+  type MessageResult,
+  type AgentStream,
   type RunSubagentTurnInput,
   type Schema,
   type SubagentTurnResult,
@@ -105,23 +111,6 @@ export type {
   SubagentInstance,
 };
 
-/**
- * The child's accepted turn number, which the run_subagent_turn activity threads through the
- * failure's details; its absence is a protocol violation, not something to guess around.
- */
-function acceptedTurnFromError(e: ApplicationFailure): number {
-  for (const detail of e.details ?? []) {
-    if (detail !== null && typeof detail === "object" && "subagent_turn" in detail)
-      return Number(detail.subagent_turn);
-  }
-  throw ApplicationFailure.create({
-    type: "SubagentProtocolError",
-    nonRetryable: true,
-    message: `${e.type} error from run_subagent_turn carried no 'subagent_turn' detail`,
-    cause: e,
-  });
-}
-
 // The workflow-local context a tool or handler reads: the runner and tool call it runs under, and
 // the message it serves.
 
@@ -151,6 +140,9 @@ function shortHex(length: number): string {
 const sendAgentMessageUpdate = defineUpdate<AgentMessageReply, [unknown]>(
   SEND_AGENT_MESSAGE_UPDATE,
 );
+const sendSubagentMessageUpdate = defineUpdate<MessageResult, [unknown]>(
+  SEND_SUBAGENT_MESSAGE_UPDATE,
+);
 const toolApprovalUpdate = defineUpdate<ToolApprovalResult, [unknown]>(TOOL_APPROVAL_UPDATE);
 const provideCallbackResultUpdate = defineUpdate<CallbackResultAck, [unknown]>(
   PROVIDE_CALLBACK_RESULT_UPDATE,
@@ -161,6 +153,8 @@ const closeSignal = defineSignal(CLOSE_SIGNAL);
 
 export class AgentWorkflowRunner {
   readonly agentId: string;
+  readonly streamLocation: AgentStream;
+  #turnResults: MessageResult[] = [];
   readonly stream: WorkflowStream;
   readonly #events: WorkflowTopicHandle<AgentEvent>;
   readonly #handlers: Readonly<Record<string, HandlerDecl>>;
@@ -173,8 +167,6 @@ export class AgentWorkflowRunner {
   #currentTurn = 0;
   #currentTurnId: string | null = null;
   #participants = 0;
-  // The events this agent published from workflow code, stamped on each as `AgentEvent.seq`.
-  #eventSeq = 0;
   #pendingTurns: Admission[] = [];
   #joining: Admission[] = [];
   // Steering queued by `steer` for the open turn, oldest first. Emptied by `claimSteering`, or
@@ -196,6 +188,11 @@ export class AgentWorkflowRunner {
       options.autoApprovalCriteriaDefault ??
       AutoApprovalCriteria.empty();
     this.agentId = config.agent_id ?? shortHex(AGENT_ID_LENGTH);
+    if (config.stream?.transport === "contrib_stream") {
+      throw new TypeError("The TypeScript runner does not support contrib_stream");
+    }
+    this.streamLocation = { transport: "workflow_streams", agent_id: this.agentId };
+    upsertMemo({ [AGENT_STREAM_MEMO]: this.streamLocation });
     const closeAfterIdleMs =
       config.close_after_idle !== null
         ? config.close_after_idle * 1000
@@ -220,6 +217,9 @@ export class AgentWorkflowRunner {
     }
     setHandler(sendAgentMessageUpdate, (m) => this.#handleSendAgentMessage(m), {
       validator: (m) => this.#validateSendAgentMessage(m),
+    });
+    setHandler(sendSubagentMessageUpdate, (raw) => this.#handleSubagentMessage(raw), {
+      validator: (raw) => this.#validateSendAgentMessage(SubagentDispatchSchema.parse(raw).message),
     });
     setHandler(toolApprovalUpdate, (d) => this.#handleToolApproval(d), {
       validator: (d) => this.#validateToolApproval(d),
@@ -290,7 +290,8 @@ export class AgentWorkflowRunner {
       current_turn: this.#currentTurn,
       turn_active: this.#participants > 0,
       turn_participants: this.#participants,
-      last_event_seq: this.#eventSeq,
+      stream: this.streamLocation,
+      stream_pending: false,
       pending_turns: this.#pendingTurns.map((a, i) => ({
         turn_number: this.#currentTurn + i + 1,
         turn_id: a.turn_id,
@@ -433,6 +434,9 @@ export class AgentWorkflowRunner {
         void this.#runParticipant(impls, admitted, false);
       }
     }
+    for (let joined = this.#joining.shift(); joined; joined = this.#joining.shift()) {
+      void this.#runParticipant(impls, joined, true);
+    }
     await condition(() => this.#participants === 0);
     if (this.#closeReason !== null)
       this.pub("", 0, { type: "agent_closed", reason: this.#closeReason }, null);
@@ -521,6 +525,7 @@ export class AgentWorkflowRunner {
           });
         }
         assertPortableJson(output.data, `Output of handler '${admitted.message.type}'`);
+        if (admitted.result) admitted.result.output = output.data as Record<string, unknown>;
         this.pub(turn_id, turn_number, {
           type: "message_handler_end",
           output: output.data as Record<string, unknown>,
@@ -532,8 +537,10 @@ export class AgentWorkflowRunner {
           this.#leaveTurn();
           return;
         }
+        if (admitted.result) admitted.result.error = errorMessage(e);
         this.pub(turn_id, turn_number, { type: "message_handler_error", message: errorMessage(e) });
       }
+      if (admitted.result) this.#turnResults.push(admitted.result);
       if (this.#leaveTurn()) {
         if (this.#steering.length > 0) {
           const dropped = this.#steering.map((m) => m.steering_id);
@@ -541,6 +548,8 @@ export class AgentWorkflowRunner {
           this.pub(turn_id, turn_number, { type: "steering_dropped", steering_ids: dropped }, null);
         }
         this.pub(turn_id, turn_number, { type: "turn_end" }, null);
+        for (const result of this.#turnResults) result.stream_offset = this.#streamHead();
+        this.#turnResults = [];
       }
     });
   }
@@ -604,7 +613,24 @@ export class AgentWorkflowRunner {
     }
   }
 
-  #handleSendAgentMessage(raw: unknown): AgentMessageReply {
+  async #handleSubagentMessage(raw: unknown): Promise<MessageResult> {
+    const dispatch = SubagentDispatchSchema.parse(raw);
+    const result: MessageResult = {
+      message_id: "", turn_id: "", turn_number: 0, output: null, error: null, stream_offset: -1,
+    };
+    this.#handleSendAgentMessage(dispatch.message, dispatch.dispatch_id, result);
+    await condition(() => result.stream_offset >= 0 || (this.#closed && this.#participants === 0));
+    if (result.stream_offset < 0) {
+      throw ApplicationFailure.create({
+        type: "AgentClosed", nonRetryable: true, message: "agent closed before the message ran",
+      });
+    }
+    return result;
+  }
+
+  #handleSendAgentMessage(
+    raw: unknown, dispatchId?: string, result?: MessageResult,
+  ): AgentMessageReply {
     const message = AgentMessageSchema.parse(raw);
     const acceptedOffset = this.#streamHead();
     const handler = this.#handlers[message.type]!;
@@ -622,6 +648,7 @@ export class AgentWorkflowRunner {
       turnNumber = this.#currentTurn;
       disposition = MessageDisposition.JOINED;
       this.#joining.push({
+        result,
         message,
         turn_id: turnId,
         turn_number: turnNumber,
@@ -632,12 +659,21 @@ export class AgentWorkflowRunner {
       turnNumber = this.#currentTurn + this.#pendingTurns.length + 1;
       disposition = this.#hasPendingWork ? MessageDisposition.QUEUED : MessageDisposition.OPENED;
       this.#pendingTurns.push({
+        result,
         message,
         turn_id: turnId,
         turn_number: turnNumber,
         message_id: messageId,
         accepted_offset: acceptedOffset,
       });
+    }
+    if (result) Object.assign(result, {
+      message_id: messageId, turn_id: turnId, turn_number: turnNumber,
+    });
+    if (dispatchId !== undefined) {
+      this.pub(turnId, turnNumber, {
+        type: "subagent_message_delivered", dispatch_id: dispatchId, subagent_turn: turnNumber,
+      }, messageId);
     }
     this.pub(
       turnId,
@@ -651,6 +687,8 @@ export class AgentWorkflowRunner {
       message_id: messageId,
       disposition,
       accepted_offset: acceptedOffset,
+      accepted_cursor: String(acceptedOffset),
+      stream: this.streamLocation,
     };
   }
 
@@ -1042,7 +1080,10 @@ export class AgentWorkflowRunner {
     let handle = `${this.agentId}-${shortHex(AGENT_ID_LENGTH)}`;
     while (this.#subagents.has(handle)) handle = `${this.agentId}-${shortHex(AGENT_ID_LENGTH)}`;
     const workflowId = `${agentKey}-subagent-${uuid4()}`;
-    const childConfig = { ...config, agent_id: handle, close_after_idle: 0 };
+    const childConfig = {
+      ...config, agent_id: handle, close_after_idle: 0,
+      stream: { transport: "workflow_streams", agent_id: handle },
+    };
     await startChild(workflowType, {
       args: data === undefined ? [childConfig] : [childConfig, data],
       workflowId,
@@ -1109,31 +1150,40 @@ export class AgentWorkflowRunner {
       const { run_subagent_turn } = proxyActivities<{
         run_subagent_turn(input: RunSubagentTurnInput): Promise<SubagentTurnResult>;
       }>({
-        // A child turn can outlast any start-to-close, so an attempt that times out resumes from
-        // its heartbeat on the next one; the attempts are uncapped, as in Python.
+        // The Update ID keeps retries attached to the same child message.
         startToCloseTimeout: DEFAULT_SUBAGENT_START_TO_CLOSE_TIMEOUT,
         heartbeatTimeout: DEFAULT_SUBAGENT_HEARTBEAT_TIMEOUT,
       });
+      const dispatchId = uuid4();
+      this.publish({
+        type: "subagent_message_sent",
+        subagent_id: inst.handle,
+        agent_key: inst.agent_key,
+        workflow_id: inst.workflow_id,
+        handler: msgType,
+        dispatch_id: dispatchId,
+        from_offset: inst.last_consumed_offset,
+      });
       const input: RunSubagentTurnInput = {
+        dispatch_id: dispatchId,
         child_workflow_id: inst.workflow_id,
         type: msgType,
         payload,
-        from_offset: inst.last_consumed_offset,
-        handle: inst.handle,
-        agent_key: inst.agent_key,
-        parent_stream_context: ctx,
       };
       let result: SubagentTurnResult;
       try {
         result = await run_subagent_turn(input);
       } catch (e) {
         const cause = e instanceof ActivityFailure ? e.cause : undefined;
-        if (
-          cause instanceof ApplicationFailure &&
-          (cause.type === "SubagentTurnError" || cause.type === "SubagentNoReply")
-        ) {
-          this.#publishReplyReceived(inst, msgType, acceptedTurnFromError(cause), "error");
-        }
+        const turn = cause instanceof ApplicationFailure
+          ? cause.details?.find((d) => d && typeof d === "object" && "subagent_turn" in d)
+          : undefined;
+        this.#publishReplyReceived(
+          inst, msgType, dispatchId,
+          turn && typeof (turn as { subagent_turn: unknown }).subagent_turn === "number"
+            ? (turn as { subagent_turn: number }).subagent_turn : null,
+          "error",
+        );
         if (cause instanceof ApplicationFailure && cause.type === "AgentClosed") {
           // Something other than this parent closed or ended the child, so the handle is dead.
           this.#forgetClosedSubagent(inst);
@@ -1148,7 +1198,7 @@ export class AgentWorkflowRunner {
         throw e;
       }
       inst.last_consumed_offset = result.consumed_offset;
-      this.#publishReplyReceived(inst, msgType, result.turn_number, "ok");
+      this.#publishReplyReceived(inst, msgType, dispatchId, result.turn_number, "ok");
       return result.output;
     } finally {
       inst.serving += 1;
@@ -1169,7 +1219,8 @@ export class AgentWorkflowRunner {
   #publishReplyReceived(
     inst: SubagentInstance,
     handler: string,
-    subagentTurn: number,
+    dispatchId: string,
+    subagentTurn: number | null,
     outcome: "ok" | "error",
   ): void {
     this.publish({
@@ -1178,6 +1229,7 @@ export class AgentWorkflowRunner {
       agent_key: inst.agent_key,
       workflow_id: inst.workflow_id,
       handler,
+      dispatch_id: dispatchId,
       subagent_turn: subagentTurn,
       outcome,
     });
@@ -1229,7 +1281,6 @@ export class AgentWorkflowRunner {
       turn_number: turnNumber,
       message_id: messageId === AMBIENT ? (messageIdStore.getStore() ?? null) : messageId,
       timestamp: Date.now() / 1000,
-      seq: ++this.#eventSeq,
       event,
     });
   }

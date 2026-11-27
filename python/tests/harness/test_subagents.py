@@ -187,31 +187,24 @@ def test_subagent_lifecycle_events_carry_workflow_id_and_round_trip():
 
 
 def test_subagent_message_sent_event_round_trips_with_dispatch_details():
-    # SubagentMessageSent marks a dispatch to a specific subagent on the parent's stream. It
-    # must round-trip through the discriminated union carrying enough to correlate with the
-    # child's own stream: the handle/workflow_id, the target handler, and the child turn
-    # number.
-    ev = SubagentMessageSent(
-        subagent_id="a3f9c2",
-        agent_key="monty",
-        workflow_id="monty-subagent-wf",
-        handler="run_script",
-        subagent_turn=3,
+    event = AgentEvent(
+        event=SubagentMessageSent(
+            subagent_id="a3f9c2",
+            agent_key="monty",
+            workflow_id="monty-subagent-wf",
+            handler="run_script",
+            dispatch_id="dispatch-1",
+            from_offset=12,
+        ),
+        agent_id="parent-wf",
+        turn_id="t1",
+        turn_number=5,
+        timestamp=0.0,
     )
-    # Envelope turn_number (the parent's turn) is deliberately DIFFERENT from subagent_turn (the
-    # child's turn) — the two must not be conflated, which is exactly why the payload field is
-    # named subagent_turn rather than turn_number.
-    envelope = AgentEvent(
-        event=ev, agent_id="parent-wf", turn_id="t1", turn_number=5, timestamp=0.0
-    )
-    back = AgentEvent.model_validate_json(envelope.model_dump_json())
-    assert type(back.event) is SubagentMessageSent
-    assert back.event.subagent_id == "a3f9c2"
-    assert back.event.agent_key == "monty"
-    assert back.event.workflow_id == "monty-subagent-wf"
-    assert back.event.handler == "run_script"
-    assert back.event.subagent_turn == 3
-    assert back.turn_number == 5  # the parent turn, on the envelope — not the subagent's
+    restored = AgentEvent.model_validate_json(event.model_dump_json())
+    assert isinstance(restored.event, SubagentMessageSent)
+    assert restored.event.dispatch_id == "dispatch-1"
+    assert restored.event.from_offset == 12
 
 
 def test_toolset_emits_namespaced_start_send_stop_tools():

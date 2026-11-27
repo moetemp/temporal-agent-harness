@@ -12,7 +12,6 @@ each step without knowing how the flow started it.
 from __future__ import annotations
 
 from temporalio import workflow
-from temporalio.contrib.workflow_streams import WorkflowStream
 
 with workflow.unsafe.imports_passed_through():
     from agents import Agent as OpenAIAgent
@@ -26,7 +25,7 @@ with workflow.unsafe.imports_passed_through():
         TextReply,
         ToolApprovalPolicy,
     )
-    from temporal_agent_harness.harness.agent_workflow import AgentWorkflowRunner
+    from temporal_agent_harness.harness.agent_workflow import AgentWorkflowRunner, WorkflowStreams
 
     from examples.agent_dag.models import StepProfile, StepSpec
     from examples.agent_dag.step_tools import STEP_TOOLS
@@ -61,7 +60,7 @@ class DagStepAgentWorkflow:
         )
         self._runner = AgentWorkflowRunner(
             config,
-            stream=WorkflowStream(),
+            stream_default=WorkflowStreams(),
             # Every step tool is simulated, so nothing here needs a person's approval.
             approval_policy_default=ToolApprovalPolicy.dangerously_skip_all(),
         )

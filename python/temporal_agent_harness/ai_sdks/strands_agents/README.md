@@ -34,7 +34,7 @@ Install the model provider you use too, e.g. `openai` for `strands.models.openai
 ```python
 from datetime import timedelta
 
-from temporalio.contrib.workflow_streams import WorkflowStream
+from temporal_agent_harness.harness.agent_workflow import WorkflowStreams
 
 from temporal_agent_harness.ai_sdks.strands_agents import TemporalSandbox
 from temporal_agent_harness.ai_sdks.strands_agents_harness import (
@@ -65,7 +65,7 @@ class WeatherAgent:
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=WorkflowStream(),
+            stream_default=WorkflowStreams(),
             approval_policy_default=ToolApprovalPolicy.allow_inherently_safe(),
         )
         self._agent = harness_strands_agent(

@@ -1,10 +1,4 @@
-# ABOUTME: The sandbox-safe contract for the subagent-turn activity — the activity NAME, its
-# input/output models, and the recommended timeouts. Part of the ``agent_protocol`` package
-# (stdlib + pydantic only) so it imports cleanly inside the Temporal workflow sandbox, where
-# the parent agent's runner lives and calls ``workflow.execute_activity``. The activity
-# IMPLEMENTATION (which needs a Temporal ``Client`` + stream client) lives in
-# ``harness/subagent_activities.py`` and is NOT sandbox-safe — the same protocol-vs-client
-# split as ``agent_interface`` here vs ``agent_client``.
+"""Sandbox-safe inputs and results for a parent dispatch to a child workflow."""
 
 from __future__ import annotations
 
@@ -14,40 +8,19 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from temporal_agent_harness.harness.agent_protocol.agent_interface import AgentMessage
-from temporal_agent_harness.harness.stream_context import TurnStreamContext
 
-# The registered name of the subagent-turn activity. Used by the activity's ``@activity.defn``
-# (in ``subagent_activities.py``) and by the in-workflow ``send_<function>`` subagent tool's
-# ``execute_activity`` call (in ``agent_workflow.py``).
 RUN_SUBAGENT_TURN_ACTIVITY = "run_subagent_turn"
 
-# The update the subagent-turn activity sends a message with. It is the ``send_agent_message``
-# admission, and the child also keeps the message's result for ``await_message``. Not in
-# ``agent_interface``, since only the harness sends it.
 SEND_SUBAGENT_MESSAGE_UPDATE = "send_subagent_message"
-# The update that waits for a message from ``send_subagent_message`` to finish and returns its
-# result. The parent gets the reply from the child itself, so a lost event can't lose it.
-AWAIT_MESSAGE_UPDATE = "await_message"
 
-# Steady heartbeat cadence for the activity. The activity heartbeats every interval; the
-# wrapper sets ``heartbeat_timeout`` to twice it, leaving one full interval of grace before
-# Temporal would consider a silent worker dead. The activity self-derives the interval as
-# ``heartbeat_timeout / 2`` (so the two stay consistent however the caller configures it).
 DEFAULT_SUBAGENT_HEARTBEAT_INTERVAL = timedelta(seconds=10)
 DEFAULT_SUBAGENT_HEARTBEAT_TIMEOUT = DEFAULT_SUBAGENT_HEARTBEAT_INTERVAL * 2
 
-# Generous upper bound on a single subagent turn. Temporal REQUIRES a start_to_close (or
-# schedule_to_close) timeout — ``heartbeat_timeout`` alone is rejected — so this is the ceiling
-# while ``heartbeat_timeout`` does the real liveness detection. It is intentionally large (a
-# subagent turn can run long); a dev wiring the subagent toolset can override it.
 DEFAULT_SUBAGENT_START_TO_CLOSE_TIMEOUT = timedelta(hours=1)
 
 
 class RunSubagentTurnInput(BaseModel):
-    """Arguments for one subagent turn — sent to the activity by the parent's in-workflow
-    ``send_<function>`` tool. There is deliberately NO turn-timeout field: the turn runs as long
-    as the activity is allowed to (bounded only by the caller's ``start_to_close_timeout`` /
-    liveness via ``heartbeat_timeout``)."""
+    """The activity forwards the parent's dispatch id to the child's Update."""
 
     child_workflow_id: str = Field(
         description="The child agent workflow this turn targets — the subagent the parent "
@@ -62,39 +35,14 @@ class RunSubagentTurnInput(BaseModel):
         description="The send_agent_message envelope 'payload': the JSON of the target "
         "handler's input model.",
     )
-    from_offset: int = Field(
-        default=0,
-        description="On Workflow Streams, the child's stream head after its previous turn (the "
-        "previous turn's consumed_offset). The activity puts it on the SubagentMessageSent event, "
-        "so a client that merges the parent's and the child's streams mounts the child there. "
-        "0 for a first turn and on ContribStream.",
-    )
-    # The following identify the dispatch for the SubagentMessageSent event the activity
-    # publishes onto the PARENT's stream when it actually sends the message (see the activity).
-    handle: str = Field(
-        description="The parent's short handle for this subagent — for the SubagentMessageSent "
-        "event the activity publishes on send."
-    )
-    agent_key: str = Field(
-        description="The wired agent key of this subagent — for the SubagentMessageSent event."
-    )
-    parent_stream_context: TurnStreamContext = Field(
-        description="The PARENT turn (turn_id + turn_number) to publish the SubagentMessageSent "
-        "event against. The activity targets its own parent workflow's stream via "
-        "publisher_from_activity; this carries which turn the dispatch belongs to."
-    )
+    dispatch_id: str
 
 
 class SubagentTurnResult(BaseModel):
     """The outcome of one subagent turn — returned by the activity to the parent's
     ``send_<function>`` tool."""
 
-    output: dict[str, Any] = Field(
-        default_factory=dict,
-        description="The child handler's reply for THIS message, as the raw JSON dict that the "
-        "child's ``await_message`` update returns. The calling send_<function> tool re-validates "
-        "it against the handler's statically known output model (boundary validation).",
-    )
+    output: dict[str, Any] = Field(default_factory=dict)
     turn_id: str = Field(description="The id of the turn the child actually ran.")
     turn_number: int = Field(
         description="The number of the turn the child actually ran."
@@ -106,22 +54,8 @@ class SubagentTurnResult(BaseModel):
     )
 
 
-class SubagentDispatch(BaseModel):
-    """The parent turn of a ``send_subagent_message``.
-
-    On ``ContribStream`` the child publishes the parent's ``subagent_message_sent``
-    in the Workflow Task that admits the message. Both agents write one Stream, so the marker
-    comes before every event of the child's turn for every reader.
-    """
-
-    agent_key: str = Field(description="The wired agent key of the child.")
-    parent_stream_context: TurnStreamContext = Field(
-        description="The marker's parent turn, and the parent's Stream."
-    )
-
-
 class SubagentMessage(BaseModel):
-    """The payload of the ``send_subagent_message`` update, a message and its dispatch."""
+    """The parent needs this id to match delivery with its request."""
 
     message: AgentMessage
-    dispatch: SubagentDispatch
+    dispatch_id: str

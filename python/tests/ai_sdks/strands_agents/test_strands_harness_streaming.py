@@ -15,7 +15,6 @@ from collections.abc import AsyncIterable, Callable
 from datetime import timedelta
 from typing import Any, cast
 
-import pytest
 from mcp import Client as MCPClient
 from mcp.server.mcpserver import MCPServer
 from strands.hooks import BeforeToolCallEvent, HookProvider, HookRegistry
@@ -24,7 +23,7 @@ from strands.sandbox.not_a_sandbox_local_environment import NotASandboxLocalEnvi
 from strands.types.streaming import StreamEvent
 from temporalio import workflow
 from temporalio.client import WorkflowHandle
-from temporalio.contrib.workflow_streams import WorkflowStream, WorkflowStreamClient
+from temporalio.contrib.workflow_streams import WorkflowStreamClient
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Worker
 
@@ -58,7 +57,11 @@ from temporal_agent_harness.harness.agent_protocol import (
     ToolApprovalDecision,
     ToolApprovalPolicy,
 )
-from temporal_agent_harness.harness.agent_workflow import AgentWorkflowRunner, Injected
+from temporal_agent_harness.harness.agent_workflow import (
+    AgentWorkflowRunner,
+    Injected,
+    WorkflowStreams,
+)
 from temporal_agent_harness.plugin import AgentHarnessPlugin
 
 
@@ -81,11 +84,11 @@ async def convert_to_celsius(fahrenheit: float) -> float:
 
 
 def _start(
-    config: AgentConfig, stream: WorkflowStream, **agent_kwargs: Any
+    config: AgentConfig, stream: WorkflowStreams, **agent_kwargs: Any
 ) -> tuple[AgentWorkflowRunner, Any]:
     runner = AgentWorkflowRunner(
         config,
-        stream=stream,
+        stream_default=stream,
         approval_policy_default=ToolApprovalPolicy.dangerously_skip_all(),
     )
     strands_agent = harness_strands_agent(
@@ -109,7 +112,7 @@ class StrandsHarnessTestAgent:
     @agent.init
     def __init__(self, config: AgentConfig) -> None:
         # WorkflowStream must be built in the @workflow.init method itself.
-        self._runner, self._agent = _start(config, WorkflowStream())
+        self._runner, self._agent = _start(config, WorkflowStreams())
 
     @agent.accepts
     async def ask(self, message: TextMessage) -> TextReply:
@@ -132,7 +135,7 @@ class StrandsInterruptingHookTestAgent:
     @agent.init
     def __init__(self, config: AgentConfig) -> None:
         self._runner, self._agent = _start(
-            config, WorkflowStream(), hooks=[_ConfirmEveryToolCall()]
+            config, WorkflowStreams(), hooks=[_ConfirmEveryToolCall()]
         )
 
     @agent.accepts
@@ -157,7 +160,7 @@ class StrandsSteeringTestAgent:
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=WorkflowStream(),
+            stream_default=WorkflowStreams(),
             approval_policy_default=ToolApprovalPolicy.dangerously_skip_all(),
         )
         self._agent = harness_strands_agent(
@@ -202,7 +205,7 @@ class StrandsMCPApprovalTestAgent:
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=WorkflowStream(),
+            stream_default=WorkflowStreams(),
             approval_policy_default=ToolApprovalPolicy.always_require_human_approval(),
         )
         self._agent = harness_strands_agent(

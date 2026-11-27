@@ -5,7 +5,6 @@ import type {
   AgentInterfaceFunction,
   AgentSseFrame,
   AgentStatusResponse,
-  AttemptSupersededEvent,
   ResumePoint,
   SubmitMessageResponse,
   ToolId,
@@ -368,8 +367,6 @@ export class AgentRunController {
   #frameCacheTimer: number | null = null;
   /** Frames staged but not yet committed. Plain array: writing it must not react. */
   #frameBuffer: AgentSseFrame[] = [];
-  /** A Superseded item shrank the buffer since the last commit; see #dropSupersededFrames. */
-  #supersededSincePublish = false;
   #flushQueued = false;
   /** Bumped on session change, to strand a flush queued against the old session. */
   #publishGeneration = 0;
@@ -1507,9 +1504,7 @@ export class AgentRunController {
             break;
           }
           if (invalidResumePoint(error) && point !== "") {
-            /* The server has no position for the point, such as after a store
-               switch or the end of retention. Read the session again from the
-               beginning, into an empty view, since the cached frames may be stale. */
+            // Cached frames may be stale when their resume point is no longer valid.
             this.#forgetFrames();
             point = "";
             continue;
@@ -1575,12 +1570,7 @@ export class AgentRunController {
         /* A stream that carried something earned a fresh budget, so hours of
            occasional blips do not add up to an exhausted one. */
         if (delivered) attempt = 0;
-        /* A read that ended cleanly with nothing past our point is the server at
-           quiescence, with us caught up: asking again repeats the answer, at two
-           Queries and an Update each. So wait for new work instead — a send from
-           any tab, or a turn another client started — and read again then. A
-           message still awaited, or a turn the agent is still running or has
-           queued, is a race worth another read now. */
+        // An idle agent has no new events until another message arrives.
         if (caughtUp && this.#awaitingMessages.size === 0) {
           const status = await this.#agentStatus(session.workflow_id);
           /* A failed status call can learn the workflow is gone or closed, which aborts this
@@ -1598,9 +1588,7 @@ export class AgentRunController {
         if (!(await this.#streamDroppedMidRun(session.workflow_id))) break;
         await this.#sleepUnlessWoken(reattachBackoffMs[attempt], signal);
         attempt += 1;
-        /* Resume only from a point that the server already sent. The point is
-           opaque, so the newest one the stream gave is the only one to use.
-           Nothing here may invent or compare points. */
+        // Only the transport can interpret these points. Arrival order determines the newest.
         point = this.lastResume || point;
       }
     } catch (error) {
@@ -1672,17 +1660,7 @@ export class AgentRunController {
     this.sending = false;
   }
 
-  /**
-   * Open a stream if none is live, WITHOUT disturbing one that already is.
-   *
-   * The second half of the client contract (`stream_merge/README.md`): submit, then
-   * make sure a stream is live. Re-attaching instead costs a new read and a status
-   * query for nothing.
-   *
-   * A stream between attempts in its backoff, or caught up and waiting for new
-   * work, counts as live — it will re-open by itself — but it is woken so the
-   * wait does not add to the round trip.
-   */
+  // An existing stream can resume itself, so another attach would duplicate reads.
   #ensureStreamLive(): void {
     const session = this.session;
     if (!session) return;
@@ -1715,14 +1693,17 @@ export class AgentRunController {
        buffer and the buffer only grows, so equal lengths mean nothing new is
        staged, and committing would rebuild every projection to reproduce the
        array already on screen. */
-    if (this.#frameBuffer.length === this.frames.length && !this.#supersededSincePublish) return;
+    if (this.#frameBuffer.length === this.frames.length) return;
     this.#publishFrames();
   }
 
   #noteMergedTurn(frame: AgentSseFrame): void {
     if (!("type" in frame.data)) return;
-    if (frame.event === "subagent_message_sent") {
-      this.#mergedTurns.set(frame.data.workflow_id, frame.data.subagent_turn);
+    if (frame.event === "subagent_message_delivered") {
+      const child = this.observedSubagents.find(
+        (agent) => agent.subagentId === frame.data.agent_id,
+      );
+      if (child) this.#mergedTurns.set(child.workflowId, frame.data.subagent_turn);
     } else if (frame.event === "subagent_stream_unavailable") {
       this.#mergedTurns.delete(frame.data.workflow_id);
     }
@@ -2209,19 +2190,17 @@ export class AgentRunController {
     }, 750);
   }
 
-  /** Drop the view's frames and its stored run, for a read that starts over from the beginning. */
   #forgetFrames(): void {
     this.frames = [];
     this.#frameKeys = new Set<string>();
     this.#frameBuffer = [];
-    this.#supersededSincePublish = false;
     this.#workflowResume = new Map<string, ResumePoint>();
     this.lastResume = "";
     const run = this.#persistedRun;
     if (!run) return;
     run.upTo = 0;
     run.seq = 0;
-    /* Chained, so a batch already queued cannot be written after the delete. */
+    // A queued cache write must finish before deletion.
     run.writes = run.writes.then(async () => {
       await deleteRuns([run.runKey]);
       run.partial = false;
@@ -2239,7 +2218,6 @@ export class AgentRunController {
     this.observedSubagents = [];
     this.#frameKeys = new Set<string>();
     this.#frameBuffer = [];
-    this.#supersededSincePublish = false;
     /* Strand any flush already queued: it would republish the old session's
        buffer over the new session's empty one. */
     this.#publishGeneration += 1;
@@ -2283,12 +2261,10 @@ export class AgentRunController {
       this.#publisherWorkflowId(frame) ?? options.sourceWorkflowId;
     const isRootFrame = publisherWorkflowId === this.session?.workflow_id;
 
-    if (frame.event === "attempt_superseded") this.#dropSupersededFrames(frame.data);
     this.#frameBuffer.push(frame);
 
     if ("resume" in frame.data && typeof frame.data.resume === "string") {
-      // The point is opaque, so the controller keeps the newest one of each stream. It is
-      // monotonic along that stream, and nothing here may compare two of them.
+      // Resume points are ordered within each source stream, not across streams.
       const resumeOwner =
         options.sourceWorkflowId ?? (isRootFrame ? publisherWorkflowId : undefined);
       if (resumeOwner) this.#workflowResume.set(resumeOwner, frame.data.resume);
@@ -2315,36 +2291,6 @@ export class AgentRunController {
   }
 
   /**
-   * Drop what a failed attempt already staged: exactly the frames the marker lists.
-   *
-   * A Stream withdraws one attempt's records, so the other events of the turn stay. Offsets
-   * are unique in one Stream, so the drop matches offsets of any agent. One attempt can write
-   * the events of two agents, such as a subagent's dispatch marker for its parent. The
-   * buffer shrinks here, which breaks the "equal lengths mean nothing new" shortcut the
-   * publish paths take, so the next publish is forced.
-   */
-  #dropSupersededFrames(marker: AttemptSupersededEvent): void {
-    const withdrawn = new Set(marker.withdrawn_offsets);
-    const kept = this.#frameBuffer.filter((frame) => {
-      if (!("type" in frame.data)) return true;
-      const offset = frame.data.event_offset;
-      if (typeof offset !== "string" || !withdrawn.has(offset)) return true;
-      this.#frameKeys.delete(frameKey(frame));
-      return false;
-    });
-    if (kept.length === this.#frameBuffer.length) return;
-    /* The store keeps the withdrawn frames and the marker, so a restore drops them again.
-       What moves is how much of the shrunk buffer is stored, which stays a prefix. */
-    const run = this.#persistedRun;
-    if (run) {
-      const stored = new Set(this.#frameBuffer.slice(0, run.upTo));
-      run.upTo = kept.filter((frame) => stored.has(frame)).length;
-    }
-    this.#frameBuffer = kept;
-    this.#supersededSincePublish = true;
-  }
-
-  /**
    * Commit everything staged so far, in one reactive write.
    *
    * The derived projections fold forward from `frames`, so a commit must only
@@ -2353,7 +2299,6 @@ export class AgentRunController {
    */
   #publishFrames(): void {
     this.#clearCatchUpFlush();
-    this.#supersededSincePublish = false;
     this.frames = this.#frameBuffer.slice();
     if (this.session) this.#clientTools.sync(this.frames, this.session.workflow_id);
     this.viewIndex = Math.min(
@@ -2386,7 +2331,7 @@ export class AgentRunController {
     if (this.#catchUpFlushTimer != null || typeof window === "undefined") return;
     /* Nothing staged means nothing to show; committing anyway would re-run every
        projection to produce the array that is already there. */
-    if (this.#frameBuffer.length === this.frames.length && !this.#supersededSincePublish) return;
+    if (this.#frameBuffer.length === this.frames.length) return;
     const generation = this.#publishGeneration;
     const delay = Math.max(0, catchUpCeilingMs - (now() - this.#catchUpStartedAt));
     this.#catchUpFlushTimer = window.setTimeout(() => {
@@ -2552,16 +2497,27 @@ export class AgentRunController {
 
     if (frame.event === "subagent_message_sent") {
       this.#upsertSubagent(
-        { ...frame.data, targetTurn: frame.data.subagent_turn },
+        frame.data,
         parentWorkflowId
       );
       void this.#fetchAgentInterface(frame.data.workflow_id);
       return;
     }
 
+    if (frame.event === "subagent_message_delivered") {
+      const child = this.observedSubagents.find(
+        (agent) => agent.subagentId === frame.data.agent_id,
+      );
+      if (child) this.#upsertSubagent({
+        subagent_id: child.subagentId, workflow_id: child.workflowId,
+        targetTurn: frame.data.subagent_turn,
+      });
+      return;
+    }
+
     if (frame.event === "subagent_reply_received") {
       this.#upsertSubagent(
-        { ...frame.data, targetTurn: frame.data.subagent_turn },
+        { ...frame.data, targetTurn: frame.data.subagent_turn ?? undefined },
         parentWorkflowId
       );
       void this.#fetchAgentInterface(frame.data.workflow_id);

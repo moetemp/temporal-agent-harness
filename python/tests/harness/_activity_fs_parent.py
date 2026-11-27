@@ -128,7 +128,7 @@ class ActivityFsParentWorkflow:
     def __init__(self, config: AgentConfig, data: StoreAgentData) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=agent_stream(),
+            stream_default=agent_stream(),
             approval_policy_default=ToolApprovalPolicy.dangerously_skip_all(),
         )
         self._run_code = agent.code_mode_tool(
@@ -158,7 +158,7 @@ class OKFParentWorkflow:
     def __init__(self, config: AgentConfig, data: StoreAgentData) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=agent_stream(),
+            stream_default=agent_stream(),
             approval_policy_default=ToolApprovalPolicy.dangerously_skip_all(),
         )
         self._run_code = agent.okf_code_mode_tool(

@@ -32,19 +32,25 @@ restarts. The worker's harness and model plugins handle the Temporal integration
 
 ```python
 from temporalio import workflow
-from temporalio.contrib.workflow_streams import WorkflowStream
 
 with workflow.unsafe.imports_passed_through():
     from agents import Agent, Runner, TResponseInputItem
     from temporal_agent_harness.harness import AgentWorkflowRunner, agent
-    from temporal_agent_harness.harness.agent_protocol import AgentConfig, TextMessage, TextReply
+    from temporal_agent_harness.harness.agent_protocol import (
+        AgentConfig, TextMessage, TextReply, ToolApprovalPolicy,
+    )
+    from temporal_agent_harness.harness.agent_workflow import WorkflowStreams
 
 
 @agent.defn
 class ChatAgent:
     @agent.init
     def __init__(self, config: AgentConfig) -> None:
-        self.runner = AgentWorkflowRunner(config, stream=WorkflowStream())
+        self.runner = AgentWorkflowRunner(
+            config,
+            stream_default=WorkflowStreams(),
+            approval_policy_default=ToolApprovalPolicy.allow_inherently_safe(),
+        )
         self.history: list[TResponseInputItem] = []
 
     @agent.accepts

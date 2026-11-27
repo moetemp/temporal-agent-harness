@@ -1444,8 +1444,8 @@ type PollMessagesInput struct {
 	// Cursor Stream offset to read from: streamHeadOffset for a new message, else the
 	// previous call's next_offset
 	Cursor int64 `json:"cursor"`
-	// StreamCursor Opaque cursor of an agent that uses temporalio.common Streams, from
-	// streamCursor or next_cursor. Unset on Workflow Streams, which uses cursor.
+	// StreamCursor Tagged Brook resume point from streamCursor or next_cursor. Workflow
+	// Streams uses cursor for its native poll Update.
 	StreamCursor *string `json:"streamCursor,omitempty"`
 }
 
@@ -1528,8 +1528,8 @@ type PollMessagesOutput struct {
 	MoreReady bool `json:"more_ready"`
 	// Closed True only when the session had already ended and the batch has no items
 	Closed *bool `json:"closed,omitempty"`
-	// NextCursor Opaque cursor for the next pollMessages call on temporalio.common
-	// Streams. Unset on Workflow Streams, which uses next_offset.
+	// NextCursor Tagged Brook resume point for the next poll. Workflow Streams returns
+	// next_offset.
 	NextCursor *string `json:"next_cursor,omitempty"`
 }
 
@@ -2146,9 +2146,8 @@ type SendMessageOutput struct {
 	// StreamHeadOffset Stream offset when the message was accepted; start the first
 	// pollMessages call here to skip earlier turns
 	StreamHeadOffset int64 `json:"streamHeadOffset"`
-	// StreamCursor Opaque cursor to start the first pollMessages call from, on an agent
-	// that uses temporalio.common Streams. Unset on Workflow Streams, which uses
-	// streamHeadOffset.
+	// StreamCursor Tagged Brook resume point for the first poll. Workflow Streams uses
+	// streamHeadOffset for its native poll Update.
 	StreamCursor *string `json:"streamCursor,omitempty"`
 }
 
@@ -2417,10 +2416,8 @@ type StreamItem struct {
 	// Data base64 of a serialized Temporal Payload whose data is the event's JSON (the
 	// harness's AgentStreamItem)
 	Data string `json:"data"`
-	// Offset Absolute position of this item in the stream, on Workflow Streams. 0 on
-	// temporalio.common Streams, whose cursor is next_cursor. So a caller can't apply an
-	// attempt_superseded event there, since its withdrawn_offsets name items by offsets
-	// that this field doesn't give
+	// Offset Workflow Streams position. Brook uses next_cursor and sets this field to
+	// zero.
 	Offset int64 `json:"offset"`
 }
 

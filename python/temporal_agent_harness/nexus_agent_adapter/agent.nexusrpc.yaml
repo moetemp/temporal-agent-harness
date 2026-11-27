@@ -99,7 +99,7 @@ $defs:
         description: "Stream offset when the message was accepted; start the first pollMessages call here to skip earlier turns"
       streamCursor:
         type: string
-        description: "Opaque cursor to start the first pollMessages call from, on an agent that uses temporalio.common Streams. Unset on Workflow Streams, which uses streamHeadOffset."
+        description: "Tagged Brook resume point for the first poll. Workflow Streams uses streamHeadOffset for its native poll Update."
     required:
       - turnNumber
       - turnId
@@ -393,7 +393,7 @@ $defs:
         description: "Stream offset to read from: streamHeadOffset for a new message, else the previous call's next_offset"
       streamCursor:
         type: string
-        description: "Opaque cursor of an agent that uses temporalio.common Streams, from streamCursor or next_cursor. Unset on Workflow Streams, which uses cursor."
+        description: "Tagged Brook resume point from streamCursor or next_cursor. Workflow Streams uses cursor for its native poll Update."
     required:
       - sessionId
       - cursor
@@ -419,7 +419,7 @@ $defs:
         description: "True only when the session had already ended and the batch has no items"
       next_cursor:
         type: string
-        description: "Opaque cursor for the next pollMessages call on temporalio.common Streams. Unset on Workflow Streams, which uses next_offset."
+        description: "Tagged Brook resume point for the next poll. Workflow Streams returns next_offset."
     required:
       - items
       - next_offset
@@ -438,7 +438,7 @@ $defs:
         description: "base64 of a serialized Temporal Payload whose data is the event's JSON (the harness's AgentStreamItem)"
       offset:
         type: integer
-        description: "Absolute position of this item in the stream, on Workflow Streams. 0 on temporalio.common Streams, whose cursor is next_cursor. So a caller can't apply an attempt_superseded event there, since its withdrawn_offsets name items by offsets that this field doesn't give"
+        description: "Workflow Streams position. Brook uses next_cursor and sets this field to zero."
     required:
       - topic
       - data

@@ -9,6 +9,7 @@ ts_project(
     tsconfig = "//typescript/packages/worker:tsconfig",
     visibility = ["//visibility:public"],
     deps = [
+        ":event-reader",
         "//typescript/packages/worker:node_modules/@temporalio/agent-harness",
         "//typescript/packages/worker:node_modules/@temporalio/client",
         "//typescript/packages/worker:node_modules/@temporalio/common",
@@ -54,6 +55,20 @@ ts_project(
         "//typescript/packages/worker:node_modules/@temporalio/activity",
         "//typescript/packages/worker:node_modules/@temporalio/agent-harness",
         "//typescript/packages/worker:node_modules/@temporalio/client",
+        "//typescript/packages/worker/src/harness/stream-merge:index",
+    ],
+)
+
+ts_project(
+    name = "event-reader",
+    srcs = ["event-reader.ts"],
+    declaration = True,
+    tsconfig = "//typescript/packages/worker:tsconfig",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//typescript/packages/worker:node_modules/@temporalio/agent-harness",
+        "//typescript/packages/worker:node_modules/@temporalio/client",
+        "//typescript/packages/worker:node_modules/@temporalio/workflow-streams",
         "//typescript/packages/worker/src/harness/stream-merge:index",
     ],
 )

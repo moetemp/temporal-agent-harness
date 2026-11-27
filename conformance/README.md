@@ -70,7 +70,7 @@ rather than by the server for a completed workflow.
 
 - Every id the harness mints becomes `<kind>-<n>`, numbered by first appearance across the
   scenario (the root agent's stream, then each subagent's in start order, then the sends):
-  `agent_id` and `subagent_id` (`agent-`), `turn_id` (`turn-`), `message_id` (`message-`),
+  `agent_id` and `subagent_id` (`agent-`), `turn_id` (`turn-`), `message_id` (`message-`), `dispatch_id` (`dispatch-`),
   `workflow_id` (`workflow-`), `evaluation_id` (`evaluation-`), `steering_id` and each entry of
   `steering_ids` (`steering-`). Tool ids come from the script and
   stay, and so does the empty `turn_id` of an event published outside a turn (a state snapshot

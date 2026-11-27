@@ -195,6 +195,13 @@ class _Merge:
             # consumer learns a subagent's detail was dropped right where it happened.
             while self._pending_markers:
                 yield (self._pending_markers.pop(0), self._root_resume_offset)
+            for cursor in self._cursors.values():
+                if cursor.head is not None and self._gates.skip(
+                    is_child=cursor.is_child,
+                    source_workflow_id=cursor.workflow_id,
+                    ev=cursor.head,
+                ):
+                    cursor.head = None
             self._ensure_pulls()
             candidates = [
                 c
@@ -225,9 +232,7 @@ class _Merge:
                 )
                 if isinstance(action, MountChild):
                     self._subagent_ids[action.workflow_id] = action.subagent_id
-                    self._mount(
-                        action.workflow_id, from_offset=action.from_offset, is_child=True
-                    )
+                    self._mount(action.workflow_id, from_offset=action.from_offset, is_child=True)
                 elif isinstance(action, UnmountChild):
                     # The child is drained + idle by the time its subagent_stopped surfaces, so
                     # closing its cursor strands no gated event and frees its in-flight poll update.
@@ -238,6 +243,11 @@ class _Merge:
                 if await self._should_stop(cur, ev):
                     return
                 continue
+
+            root = next(c for c in self._cursors.values() if not c.is_child)
+            if root.exhausted and root.head is None:
+                # Terminating a parent can leave its child running without a reply to wait for.
+                return
 
             # No ready head. The ONLY way a stalled/dead child can wedge the parent is a buffered
             # parent ``subagent_reply_received`` close-gated on that child; that's the only thing we
@@ -276,9 +286,7 @@ class _Merge:
                 # child ⇒ no timeout: a genuinely idle/slow LIVE stream is waited on indefinitely and
                 # never spuriously dropped.
                 timeout = (
-                    min(self._stall_deadlines.values()) - now
-                    if self._stall_deadlines
-                    else None
+                    min(self._stall_deadlines.values()) - now if self._stall_deadlines else None
                 )
                 done, _ = await asyncio.wait(
                     pending, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
@@ -414,18 +422,21 @@ class _Merge:
             # Already given up on (e.g. both a completed pull and a stuck gate referenced it).
             await self._unmount(workflow_id)
             return
-        if self._abandoned_a_turn(workflow_id):
+        rejected = any(
+            cursor.head is not None
+            and isinstance(cursor.head.event, SubagentReplyReceived)
+            and cursor.head.event.workflow_id == workflow_id
+            and cursor.head.event.subagent_turn is None
+            for cursor in self._cursors.values()
+        )
+        if not rejected and self._abandoned_a_turn(workflow_id):
             self._pending_markers.append(self._unavailable_event(workflow_id))
         self._gates.mark_gone(workflow_id)
         await self._unmount(workflow_id)
 
     def _abandoned_a_turn(self, workflow_id: str) -> bool:
-        """Whether we're dropping ``workflow_id`` with a turn whose detail we never delivered — its
-        ``subagent_message_sent`` was emitted (turn ``opened``) but its child ``turn_end`` was not.
-        That's exactly "we lost this subagent's turn detail," which is what the marker announces."""
-        started = {t for (wf, t) in self._gates.opened if wf == workflow_id}
-        ended = {t for (wf, t) in self._gates.child_turn_ended if wf == workflow_id}
-        return bool(started - ended)
+        """A dispatch with no delivery also has unread child detail."""
+        return self._gates.has_unfinished_dispatch(workflow_id)
 
     def _unavailable_event(self, workflow_id: str) -> AgentEvent:
         """Synthesize the ``subagent_stream_unavailable`` marker for a given-up child.

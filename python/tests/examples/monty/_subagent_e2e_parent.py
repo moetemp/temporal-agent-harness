@@ -20,14 +20,13 @@ from __future__ import annotations
 import asyncio
 
 from temporalio import workflow
-from temporalio.contrib.workflow_streams import WorkflowStream
 
 with workflow.unsafe.imports_passed_through():
     from pydantic import BaseModel, Field
 
     from temporal_agent_harness.harness import agent
     from temporal_agent_harness.harness.agent_protocol import AgentConfig, TextReply, ToolApprovalPolicy
-    from temporal_agent_harness.harness.agent_workflow import AgentWorkflowRunner
+    from temporal_agent_harness.harness.agent_workflow import AgentWorkflowRunner, WorkflowStreams
     from temporal_agent_harness.harness.subagent_toolset import _resolve_workflow_type
 
     from examples.monty.workflow import MontyDynamicAgentWorkflow
@@ -78,7 +77,7 @@ class SubagentE2EParentWorkflow:
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=WorkflowStream(),
+            stream_default=WorkflowStreams(),
             # The handler calls the runner's subagent methods directly (not via run_tool), so
             # tool approval never enters the picture; any policy works.
             approval_policy_default=ToolApprovalPolicy.dangerously_skip_all(),
@@ -131,7 +130,7 @@ class ApprovalGatedSubagentParentWorkflow:
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=WorkflowStream(),
+            stream_default=WorkflowStreams(),
             approval_policy_default=ToolApprovalPolicy.always_require_human_approval(),
         )
 

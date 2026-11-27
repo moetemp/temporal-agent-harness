@@ -3,18 +3,11 @@
 
 from __future__ import annotations
 
-import dataclasses
 from datetime import timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from nexusrpc import HandlerError, HandlerErrorType
-from temporalio.contrib.workflow_streams import PollResult
-from temporalio.contrib.workflow_streams._types import _WorkflowStreamWireItem
-from temporalio.converter import DataConverter
-from temporalio.exceptions import ApplicationError
-from temporalio.service import RPCError, RPCStatusCode
-
 from temporal_agent_harness.harness.agent_client import MidTurnRejectedError
 from temporal_agent_harness.harness.agent_protocol import (
     AGENT_ID_LENGTH,
@@ -23,15 +16,18 @@ from temporal_agent_harness.harness.agent_protocol import (
     AgentStatus,
     AutoApprovalCriteria,
     CloseReason,
+    ContribStreamLocation,
     MessageDisposition,
     PendingApproval,
     PendingCallback,
     PendingTurn,
     ToolApprovalPolicy,
+    WorkflowStreamsLocation,
 )
 from temporal_agent_harness.harness.agent_protocol.agent_interface import CallbackResultAck
 from temporal_agent_harness.nexus_agent_adapter.generated import (
     ApprovalPolicy,
+    PollMessagesInput,
     PollMessagesOutput,
     ProvideCallbackResultInput,
     ProvideCallbackResultInputResult,
@@ -41,13 +37,17 @@ from temporal_agent_harness.nexus_agent_adapter.generated import (
     SendAgentMessageInputStartData,
     StartConfig,
     StartConfigAutoApprovalCriteria,
-    StreamItem,
 )
 from temporal_agent_harness.nexus_agent_adapter.handler import (
     AgentServiceHandler,
     Config,
     _is_workflow_already_completed,
 )
+from temporalio.contrib.workflow_streams import PollResult
+from temporalio.contrib.workflow_streams._types import _WorkflowStreamWireItem
+from temporalio.converter import DataConverter
+from temporalio.exceptions import ApplicationError
+from temporalio.service import RPCError, RPCStatusCode
 
 _payload_converter = DataConverter.default.payload_converter
 
@@ -102,7 +102,11 @@ def test_send_agent_message_input_uses_the_contracts_camel_case_names() -> None:
 
 def _pending_callback(output_schema: dict[str, object]) -> PendingCallback:
     return PendingCallback(
-        tool_id="t1", tool_name="ask_user", tool_input={}, output_schema=output_schema, turn_number=1
+        tool_id="t1",
+        tool_name="ask_user",
+        tool_input={},
+        output_schema=output_schema,
+        turn_number=1,
     )
 
 
@@ -161,6 +165,7 @@ async def test_send_agent_message_starts_the_session_with_the_callers_config_and
             message_id="m-1",
             disposition=MessageDisposition.QUEUED,
             accepted_offset=17,
+            stream=WorkflowStreamsLocation(agent_id=_AGENT_ID),
         )
     )
     handler = AgentServiceHandler(client=MagicMock(), config=_CONFIG)
@@ -212,7 +217,11 @@ async def test_send_agent_message_without_start_config_uses_the_agents_defaults(
     mock_agent_client = mock_agent_client_cls.return_value
     mock_agent_client.start_and_submit_message = AsyncMock(
         return_value=AgentMessageReply(
-            turn_number=1, turn_id="t", message_id="m", disposition=MessageDisposition.OPENED
+            turn_number=1,
+            turn_id="t",
+            message_id="m",
+            disposition=MessageDisposition.OPENED,
+            stream=WorkflowStreamsLocation(agent_id=_AGENT_ID),
         )
     )
     handler = AgentServiceHandler(client=MagicMock(), config=_CONFIG)
@@ -265,9 +274,7 @@ async def test_query_agent_status_carries_every_status_field(
             current_turn=4,
             turn_active=True,
             turn_participants=2,
-            pending_turns=[
-                PendingTurn(turn_number=5, turn_id="t5", message_id="m5", message="{}")
-            ],
+            pending_turns=[PendingTurn(turn_number=5, turn_id="t5", message_id="m5", message="{}")],
             pending_approvals=[
                 PendingApproval(
                     tool_id="call-1",
@@ -386,14 +393,55 @@ def test_poll_result_decodes_as_poll_messages_output() -> None:
     assert decoded.closed is None
 
 
-def test_poll_result_and_poll_messages_output_have_the_same_wire_fields() -> None:
-    # The mirror stated as a field-set equality, so an added PollResult field is caught
-    # even if no test happens to carry a value for it. ``closed`` and ``next_cursor`` are the
-    # handler's own: a synchronous answer, and the cursor of a temporalio.streams Streams agent.
-    poll_result_fields = {f.name for f in dataclasses.fields(PollResult)}
-    output_fields = {f.name for f in dataclasses.fields(PollMessagesOutput)}
+def _handler_with_location(location):
+    client = MagicMock()
+    handle = client.get_workflow_handle.return_value
+    description = MagicMock()
+    description.memo_value = AsyncMock(return_value=location.model_dump())
+    handle.describe = AsyncMock(return_value=description)
+    return AgentServiceHandler(client, _CONFIG)
 
-    assert poll_result_fields == output_fields - {"closed", "next_cursor"}
-    assert {f.name for f in dataclasses.fields(_WorkflowStreamWireItem)} == {
-        f.name for f in dataclasses.fields(StreamItem)
-    }
+
+async def test_poll_uses_the_declared_location_without_a_status_query():
+    handler = _handler_with_location(WorkflowStreamsLocation(agent_id=_AGENT_ID))
+    nexus_client = MagicMock()
+    nexus_client.start_workflow_update = AsyncMock()
+
+    result = await handler.poll_messages(
+        _ctx(), nexus_client, PollMessagesInput(session_id="s1", cursor=17)
+    )
+
+    assert result is nexus_client.start_workflow_update.return_value
+    args = nexus_client.start_workflow_update.await_args
+    assert args.args[0] == "p-s1"
+    assert args.args[2].from_offset == 17
+    handler._client.get_workflow_handle.return_value.query.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("location", "cursor"),
+    [
+        (WorkflowStreamsLocation(agent_id=_AGENT_ID), "contrib_stream@12"),
+        (
+            ContribStreamLocation(
+                agent_id=_AGENT_ID, ancestor_ids=[], stream_id="stream", store="store"
+            ),
+            "workflow_streams@12",
+        ),
+    ],
+)
+async def test_poll_rejects_a_cursor_from_another_transport(location, cursor):
+    handler = _handler_with_location(location)
+    nexus_client = MagicMock()
+    nexus_client.start_workflow_update = AsyncMock()
+
+    with pytest.raises(HandlerError) as raised:
+        await handler.poll_messages(
+            _ctx(),
+            nexus_client,
+            PollMessagesInput(session_id="s1", cursor=0, stream_cursor=cursor),
+        )
+
+    assert raised.value.type == HandlerErrorType.BAD_REQUEST
+    nexus_client.start_workflow_update.assert_not_called()
+    handler._client.get_workflow_handle.return_value.query.assert_not_called()

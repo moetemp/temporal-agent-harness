@@ -17,7 +17,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model, ModelResolutionContext
 from pydantic_ai.models.instrumented import InstrumentedModel
 from pydantic_ai.models.test import TestModel
-from temporalio.contrib.workflow_streams import WorkflowStream, WorkflowStreamClient
+from temporalio.contrib.workflow_streams import WorkflowStreamClient
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Worker
 
@@ -40,7 +40,7 @@ from temporal_agent_harness.harness.agent_protocol import (
     TextReply,
     ToolApprovalPolicy,
 )
-from temporal_agent_harness.harness.agent_workflow import AgentWorkflowRunner
+from temporal_agent_harness.harness.agent_workflow import AgentWorkflowRunner, WorkflowStreams
 from temporal_agent_harness.plugin import AgentHarnessPlugin
 
 
@@ -83,10 +83,10 @@ _RESOLVED_MODEL_AGENT = _weather_agent(
 
 
 class _WeatherAgentBase:
-    def _start(self, config: AgentConfig, stream: WorkflowStream) -> None:
+    def _start(self, config: AgentConfig, stream: WorkflowStreams) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=stream,
+            stream_default=stream,
             approval_policy_default=ToolApprovalPolicy.dangerously_skip_all(),
         )
 
@@ -99,7 +99,7 @@ class _WeatherAgentBase:
 class _NamedModelAgent(_WeatherAgentBase):
     @agent.init
     def __init__(self, config: AgentConfig) -> None:
-        self._start(config, WorkflowStream())  # must be built in the @workflow.init method itself
+        self._start(config, WorkflowStreams())  # must be built in the @workflow.init method itself
 
     @agent.accepts
     async def ask(self, message: TextMessage) -> TextReply:
@@ -111,7 +111,7 @@ class _NamedModelAgent(_WeatherAgentBase):
 class _InstanceModelAgent(_WeatherAgentBase):
     @agent.init
     def __init__(self, config: AgentConfig) -> None:
-        self._start(config, WorkflowStream())  # must be built in the @workflow.init method itself
+        self._start(config, WorkflowStreams())  # must be built in the @workflow.init method itself
 
     @agent.accepts
     async def ask(self, message: TextMessage) -> TextReply:
@@ -123,7 +123,7 @@ class _InstanceModelAgent(_WeatherAgentBase):
 class _ResolvedModelAgent(_WeatherAgentBase):
     @agent.init
     def __init__(self, config: AgentConfig) -> None:
-        self._start(config, WorkflowStream())  # must be built in the @workflow.init method itself
+        self._start(config, WorkflowStreams())  # must be built in the @workflow.init method itself
 
     @agent.accepts
     async def ask(self, message: TextMessage) -> TextReply:

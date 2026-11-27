@@ -94,16 +94,15 @@ const searchSubagentId = `${rootAgentId}-b52e04`;
 const searchSubagentWorkflowId = "agent-session-mock-qa-search";
 let rootFrames = 0;
 
-// Shaped like the server's encoded point, `<seq>@<cursor>`, so the mock exercises
-// the same opaque handling the real one does rather than a bare number.
+// Mock tokens use the same transport tag as the server.
 function mockResumePoint(seq: number): ResumePoint {
-  return `${seq}@mock-${seq}`;
+  return `workflow_streams@${seq}`;
 }
 
 export function frame<T extends keyof AgentSseEventMap>(
   event: T,
-  data: Omit<AgentSseEventMap[T], "agent_id" | "resume" | "seq"> &
-    { agent_id?: string; resume?: ResumePoint; seq?: number | null }
+  data: Omit<AgentSseEventMap[T], "agent_id" | "resume"> &
+    { agent_id?: string; resume?: ResumePoint }
 ): AgentSseFrame {
   const agentId = data.agent_id ?? rootAgentId;
   if (agentId === rootAgentId) rootFrames += 1;
@@ -116,7 +115,6 @@ export function frame<T extends keyof AgentSseEventMap>(
       // message_id: null. Enforced here rather than at every call site, so the mock cannot
       // drift into attributing them to a message.
       ...(event === "turn_started" || event === "turn_end" ? { message_id: null } : {}),
-      seq: data.seq ?? null,
       resume: data.resume ?? mockResumePoint(rootFrames)
     } as AgentSseEventMap[T]
   } as AgentSseFrame;
@@ -805,8 +803,13 @@ const frames: AgentSseFrame[] = [
     agent_key: "research",
     workflow_id: searchSubagentWorkflowId,
     handler: "summarize_budget_examples",
-    subagent_turn: 1,
+    dispatch_id: "research-dispatch",
     from_offset: 0
+  }),
+  frame("subagent_message_delivered", {
+    type: "subagent_message_delivered", ...meta(1, 138.3),
+    agent_id: searchSubagentId, turn_id: "search-turn-001",
+    dispatch_id: "research-dispatch", subagent_turn: 1,
   }),
   frame("message_accepted", {
     type: "message_accepted",
@@ -861,6 +864,7 @@ const frames: AgentSseFrame[] = [
     agent_key: "research",
     workflow_id: searchSubagentWorkflowId,
     handler: "summarize_budget_examples",
+    dispatch_id: "research-dispatch",
     subagent_turn: 1,
     outcome: "ok"
   }),

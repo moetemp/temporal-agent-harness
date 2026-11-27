@@ -37,6 +37,7 @@ from temporal_agent_harness.harness.agent_client import (
     ResumePoint,
     ToolApprovalError,
 )
+from temporal_agent_harness.harness.stream_reader import StreamNotReadyError
 from temporal_agent_harness.harness.agent_protocol import (
     AgentConfig,
     AgentEvent,
@@ -321,14 +322,17 @@ def create_agent_harness_app(
 
     @app.get("/api/attach")
     async def attach(
-        session_id: str, resume: str = "", from_offset: int | None = None
+        session_id: str, resume: str = ""
     ) -> Response:
         client = AgentClient(temporal=app.state.temporal, workflow_id=session_id)
-        if from_offset is not None and not resume:
-            # A client that sends ``from_offset`` means a Workflow Streams root offset.
-            resume = ResumePoint(cursor=str(from_offset)).encode()
         try:
             items = await client.attach(on_item=_yield_item, resume=resume)
+        except StreamNotReadyError:
+            return JSONResponse(
+                status_code=503,
+                content={"error": "stream_not_ready"},
+                headers={"Retry-After": "1"},
+            )
         except ValueError as e:
             # A stale tab after a Store switch, or a point from the other event stream (a
             # ``TurnCursorError``). The UI then reads from the beginning. The token isn't echoed.
@@ -779,7 +783,7 @@ def _reply_json(reply: AgentMessageReply) -> dict[str, Any]:
     content = {k: v for k, v in asdict(reply).items() if k not in ("stream", "accepted_cursor")}
     offset = reply.accepted_offset
     cursor = reply.accepted_cursor or (str(offset) if offset else "")
-    content["resume"] = ResumePoint(cursor=cursor).encode()
+    content["resume"] = ResumePoint(transport=reply.stream.transport, cursor=cursor).encode()
     return content
 
 
@@ -792,10 +796,6 @@ def _sse(event: str, data: dict, resume: ResumePoint | None = None) -> bytes:
         encoded = resume.encode()
         if encoded:
             payload["resume"] = encoded
-        if resume.offset:
-            # The event's own place on the Stream, as a string, so an ``attempt_superseded``
-            # can name it exactly.
-            payload["event_offset"] = resume.offset
     return f"event: {event}\ndata: {json.dumps(payload)}\n\n".encode()
 
 
@@ -812,9 +812,6 @@ def _yield_item(item, resume: ResumePoint | None = None) -> bytes:
             # older server that didn't say".
             "message_id": item.message_id,
             "timestamp": item.timestamp,
-            # The agent's own count, which a client compares with ``last_event_seq`` on
-            # ``/api/status`` to know it has caught up.
-            "seq": item.seq,
         }
         return _sse(payload.type, data, resume)
     return b""

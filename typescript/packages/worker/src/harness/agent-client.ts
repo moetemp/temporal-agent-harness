@@ -4,13 +4,18 @@
 
 import {
   WorkflowUpdateFailedError,
+  ServiceError,
+  QueryRejectedError,
+  QueryNotRegisteredError,
   WithStartWorkflowOperation,
   type Client,
 } from "@temporalio/client";
 import type { Workflow } from "@temporalio/common";
-import { WorkflowStreamClient } from "@temporalio/workflow-streams/client";
 import {
   AGENT_INTERFACE_QUERY,
+  AGENT_STREAM_MEMO,
+  AgentStreamSchema,
+  type AgentStream,
   AGENT_STATUS_QUERY,
   PROVIDE_CALLBACK_RESULT_UPDATE,
   SEND_AGENT_MESSAGE_UPDATE,
@@ -26,7 +31,8 @@ import {
 import type { z } from "zod";
 import type { AgentWorkflow } from "@temporalio/agent-harness";
 import type { HandlerDecl } from "@temporalio/agent-harness";
-import { mergeStream, selectLive, selectReplay, type Cursor } from "./stream-merge/index.ts";
+import { createEventReader, decodeResume, type EventReaderFactory } from "./event-reader.ts";
+export type { EventReader, EventReaderFactory, ReadEventsOptions } from "./event-reader.ts";
 
 export {
   mergeStream,
@@ -36,6 +42,8 @@ export {
 } from "./stream-merge/index.ts";
 
 export const DEFAULT_TURN_TIMEOUT_SECONDS = 300;
+
+export class StreamNotReadyError extends Error {}
 
 export class AgentTurnTimeout extends Error {
   override name = "AgentTurnTimeout";
@@ -95,13 +103,49 @@ export type MessagePayload<A, K extends MessageType<A>> =
 export class AgentClient<A = unknown> {
   readonly temporal: Client;
   readonly workflowId: string;
-  constructor(temporal: Client, workflowId: string) {
+  readonly #readerFactory: EventReaderFactory;
+  constructor(
+    temporal: Client, workflowId: string, readerFactory: EventReaderFactory = createEventReader,
+  ) {
+    this.#readerFactory = readerFactory;
     this.temporal = temporal;
     this.workflowId = workflowId;
   }
 
   #handle() {
     return this.temporal.workflow.getHandle(this.workflowId);
+  }
+
+  async getStreamLocation(): Promise<AgentStream> {
+    const description = await this.#handle().describe();
+    const value = description.memo?.[AGENT_STREAM_MEMO];
+    if (value === undefined) {
+      throw new StreamNotReadyError("The agent has not recorded its stream location");
+    }
+    return AgentStreamSchema.parse(value);
+  }
+
+  async #optionalStatus(): Promise<AgentStatus | null> {
+    try {
+      return await this.temporal.connection.withDeadline(
+        Date.now() + 1_000, () => this.getStatus(),
+      );
+    } catch (error) {
+      if (
+        error instanceof ServiceError || error instanceof QueryRejectedError ||
+        error instanceof QueryNotRegisteredError
+      ) return null;
+      throw error;
+    }
+  }
+
+  async #statusForRead(): Promise<AgentStatus | null> {
+    let status = await this.#optionalStatus();
+    while (status?.stream_pending && !status.turn_active && status.pending_turns.length === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      status = await this.#optionalStatus();
+    }
+    return status;
   }
 
   getStatus(): Promise<AgentStatus> {
@@ -242,7 +286,7 @@ export class AgentClient<A = unknown> {
       stallGraceSeconds?: number;
       updateId?: string | null;
     } = {},
-  ): Promise<AsyncGenerator<readonly [AgentStreamOutput, number], void, unknown>> {
+  ): Promise<AsyncGenerator<readonly [AgentStreamOutput, string], void, unknown>> {
     const reply = await this.submitMessage(type, payload, { updateId });
     if (reply.disposition === "joined") {
       throw new JoinedTurnError(
@@ -261,19 +305,20 @@ export class AgentClient<A = unknown> {
     // Aborting ends the merge even while it waits on a poll, so a timeout or an early exit by the
     // consumer always closes its subscriptions.
     const abort = new AbortController();
-    const merged = mergeStream({
-      client: this.temporal,
-      rootWorkflowId: this.workflowId,
-      rootFromOffset: reply.accepted_offset,
+    const location = reply.stream;
+    const reader = this.#readerFactory(this.temporal, this.workflowId, location);
+    const merged = reader.read({
+      cursor: reply.accepted_cursor,
       skipUntilTurnId: reply.turn_id,
-      select: selectLive,
-      shouldStop: async (cursor: Cursor, ev: AgentEvent) =>
-        !cursor.isChild && ev.turn_id === reply.turn_id && ev.event.type === "turn_end",
+      live: true,
+      shouldStop: async (own, ev) =>
+        own && ev.turn_id === reply.turn_id && ev.event.type === "turn_end",
       ...(stallGraceSeconds === undefined ? {} : { stallGraceSeconds }),
       signal: abort.signal,
     });
     const deadline = timeoutSeconds === null ? Infinity : Date.now() + timeoutSeconds * 1000;
     const timedOut = Symbol("timeout");
+    let resume = `${location.transport}@${reply.accepted_cursor}`;
     try {
       while (true) {
         let timer: ReturnType<typeof setTimeout> | undefined;
@@ -296,19 +341,20 @@ export class AgentClient<A = unknown> {
             new AgentTurnTimeout(
               `turn ${reply.turn_number} did not complete within ${timeoutSeconds}s`,
             ),
-            -1,
+            resume,
           ] as const;
           return;
         }
         if (next.done) return;
-        const [ev, resumeOffset] = next.value;
+        const [ev, cursor] = next.value;
+        resume = `${location.transport}@${cursor}`;
         if (ev.message_id === reply.message_id && ev.event.type === "message_handler_error") {
           yield [
             new AgentTurnError(ev.event.message || "agent turn failed"),
-            resumeOffset,
+            resume,
           ] as const;
         } else {
-          yield [ev, resumeOffset] as const;
+          yield [ev, resume] as const;
         }
       }
     } finally {
@@ -317,44 +363,51 @@ export class AgentClient<A = unknown> {
     }
   }
 
-  /**
-   * Replay the merged stream from `fromOffset`, then tail it; ends once the agent is idle and
-   * every turn it has run is caught up.
-   */
   async attach({
-    fromOffset = 0,
+    resume = "",
     stallGraceSeconds,
-  }: { fromOffset?: number; stallGraceSeconds?: number } = {}): Promise<
-    AsyncGenerator<readonly [AgentEvent, number], void, unknown>
+  }: { resume?: string; stallGraceSeconds?: number } = {}): Promise<
+    AsyncGenerator<readonly [AgentEvent, string], void, unknown>
   > {
-    const status = await this.getStatus();
-    const head = await WorkflowStreamClient.create(this.temporal, this.workflowId).getOffset();
-    if (head <= fromOffset && !status.turn_active && status.pending_turns.length === 0) {
+    let location: AgentStream;
+    let status: AgentStatus | null;
+    try {
+      location = await this.getStreamLocation();
+      status = await this.#optionalStatus();
+    } catch (error) {
+      if (!(error instanceof StreamNotReadyError)) throw error;
+      status = await this.#optionalStatus();
+      location = await this.getStreamLocation();
+    }
+    const reader = this.#readerFactory(this.temporal, this.workflowId, location);
+    const cursor = decodeResume(resume, location);
+    if (status && !status.turn_active && status.pending_turns.length === 0 &&
+        !status.close_reason && !status.stream_pending && await reader.atHead(cursor)) {
       return (async function* () {})();
     }
-    let highestCompletedTurn = 0;
-    return mergeStream({
-      client: this.temporal,
-      rootWorkflowId: this.workflowId,
-      rootFromOffset: fromOffset,
-      skipUntilTurnId: null,
-      select: selectReplay,
+    const events = reader.read({
+      cursor,
       ...(stallGraceSeconds === undefined ? {} : { stallGraceSeconds }),
-      shouldStop: async (cursor, ev) => {
-        if (cursor.isChild) return false;
-        const registrationSnapshot = ev.event.type === "state_snapshot" && ev.turn_number === 0;
-        if (ev.event.type !== "turn_end" && !registrationSnapshot) return false;
-        highestCompletedTurn = Math.max(highestCompletedTurn, ev.turn_number);
-        if (cursor.headOffset + 1 < head) return false;
-        try {
-          const s = await this.getStatus();
-          return (
-            !s.turn_active && s.pending_turns.length === 0 && highestCompletedTurn >= s.current_turn
-          );
-        } catch {
-          return true;
+      shouldStop: async (own, event, next) => {
+        if (!own) return false;
+        const registration = event.turn_number === 0 &&
+          (event.event.type === "state_snapshot" || event.event.type === "state_patch");
+        if (event.event.type !== "turn_end" && !registration) return false;
+        const latest = await this.#statusForRead();
+        if (!latest || latest.turn_active || latest.pending_turns.length > 0 ||
+            latest.close_reason || latest.stream_pending) {
+          return false;
         }
+        if (event.event.type === "turn_end" && event.turn_number < latest.current_turn) {
+          return false;
+        }
+        return reader.atHead(next);
       },
     });
+    return (async function* () {
+      for await (const [event, next] of events) {
+        yield [event, `${location.transport}@${next}`] as const;
+      }
+    })();
   }
 }

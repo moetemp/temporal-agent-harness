@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 from temporalio import workflow
-from temporalio.contrib.workflow_streams import WorkflowStream
 
 with workflow.unsafe.imports_passed_through():
     from temporal_agent_harness.harness import agent
@@ -15,7 +14,7 @@ with workflow.unsafe.imports_passed_through():
         TextReply,
         ToolApprovalPolicy,
     )
-    from temporal_agent_harness.harness.agent_workflow import AgentWorkflowRunner
+    from temporal_agent_harness.harness.agent_workflow import AgentWorkflowRunner, WorkflowStreams
 
     from examples.agent_dag.models import StepProfile, StepSpec
     from examples.agent_dag.step_agent import WORKFLOW_TYPE
@@ -31,7 +30,7 @@ class EchoStepAgentWorkflow:
         self.profile.set(StepProfile.model_validate(spec.model_dump()))
         self._runner = AgentWorkflowRunner(
             config,
-            stream=WorkflowStream(),
+            stream_default=WorkflowStreams(),
             approval_policy_default=ToolApprovalPolicy.dangerously_skip_all(),
         )
 

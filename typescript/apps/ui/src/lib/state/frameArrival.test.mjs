@@ -515,51 +515,6 @@ describe("frame arrival", () => {
     stream.end();
   });
 
-  // A Stream withdraws one failed attempt's records. The marker lists their
-  // offsets, and only those are dropped, of any agent. Its Superseded item shares an offset
-  // with the first record of the retry, so the marker has no offset, and that record stays.
-  it("a superseded attempt drops exactly the frames it names", async () => {
-    const stream = controllableStream();
-    const { controller, attachCalls, finish } = boot({
-      sessions: [session("wf-retry")],
-      streamFor: () => stream
-    });
-    const onStream = (agentId, offset, text) => ({
-      ...frame(agentId, 0),
-      data: { ...frame(agentId, 0).data, event_offset: offset, delta: text, timestamp: 1 }
-    });
-
-    void controller.selectSession("wf-retry");
-    await waitFor("the first attach", () => attachCalls.length === 1);
-    stream.push(
-      onStream("root", "1879862925380812801", "kept "),
-      onStream("root", "1879862925380812802", "half "),
-      onStream("root-b52e04", "1879862925380812803", "a child's "),
-      // The same attempt wrote an event of another agent, which the marker lists too.
-      onStream("root-b52e04", "1879862925380812805", "the attempt's child event "),
-      {
-        event: "attempt_superseded",
-        data: {
-          type: "attempt_superseded",
-          agent_id: "root",
-          turn_id: "t1",
-          turn_number: 1,
-          timestamp: 2,
-          resume: "4@c",
-          withdrawn_offsets: ["1879862925380812802", "1879862925380812805"]
-        }
-      },
-      onStream("root", "1879862925380812804", "whole")
-    );
-    finish("wf-retry");
-    stream.end();
-    await waitFor("the frames to reach the view", () => controller.frames.length === 4);
-    assert.deepEqual(
-      controller.frames.map((f) => f.data.event_offset),
-      ["1879862925380812801", "1879862925380812803", undefined, "1879862925380812804"]
-    );
-  });
-
   // The budget stops asking on purpose, so something has to notice when asking
   // is worth it again. An outage that outlasts the budget is the case; an
   // `online` event arriving while a stream is perfectly healthy is the trap.

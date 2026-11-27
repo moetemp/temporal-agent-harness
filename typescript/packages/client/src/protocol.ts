@@ -104,10 +104,6 @@ export interface AgentEvent {
    */
   timestamp: number;
   /**
-   * The publishing agent's own count of the events it published from workflow code, from 1. `None` for an event that an activity published. A client compares it with `AgentStatus.last_event_seq` to know it has caught up.
-   */
-  seq: number | null;
-  /**
    * The wrapped stream-event payload — a discriminated union over `type` that Temporal's Pydantic converter reconstructs to the concrete payload subtype on read.
    */
   event:
@@ -139,9 +135,9 @@ export interface AgentEvent {
     | SubagentStarted
     | SubagentStopped
     | SubagentMessageSent
+    | SubagentMessageDelivered
     | SubagentReplyReceived
     | SubagentStreamUnavailable
-    | AttemptSuperseded
     | ReplyDelta
     | ThoughtSummaryDelta
     | TextAnnotationDelta
@@ -195,21 +191,6 @@ export interface AgentStateSnapshot {
   value: {
     [k: string]: unknown | undefined;
   };
-}
-/**
- * Records of a failed attempt that a consumer must drop.
- *
- * An activity that streams half an answer and then fails leaves those records in the Stream.
- * Its retry calls the model again and writes other words. A Workflow Task that fails after
- * its Local Activities wrote leaves records too. The store can't remove them, so the reader
- * tells the consumer which ones they are. The envelope gives the agent that wrote them.
- */
-export interface AttemptSuperseded {
-  type: "attempt_superseded";
-  /**
-   * The Stream offsets of the withdrawn records, in order, as opaque strings. A read that resumes from a cursor also lists the ones that an earlier read gave in the same turn.
-   */
-  withdrawn_offsets: string[];
 }
 /**
  * An automatic approval evaluator returned a verdict, closing its bracket.
@@ -539,6 +520,14 @@ export interface SteeringEnqueued {
   text: string;
 }
 /**
+ * The child admitted this dispatch. The envelope identifies its message and turn.
+ */
+export interface SubagentMessageDelivered {
+  type: "subagent_message_delivered";
+  dispatch_id: string;
+  subagent_turn: number;
+}
+/**
  * This agent dispatched one message (a turn) to a subagent it is driving.
  */
 export interface SubagentMessageSent {
@@ -560,26 +549,16 @@ export interface SubagentMessageSent {
    */
   handler: string;
   /**
-   * The turn number ON THE SUBAGENT that this dispatch starts — distinct from the enclosing AgentEvent's `turn_number`, which is THIS agent's (the parent's) turn. Several dispatches in one parent turn share that envelope turn_number but get distinct subagent_turn values; pairs with the turn_number on the subagent's OWN stream events.
+   * The parent's id for this dispatch.
    */
-  subagent_turn: number;
+  dispatch_id: string;
   /**
    * The offset in the SUBAGENT's OWN stream at which this turn's events begin (the child stream position the parent resumes consumption from for this turn). A client merging the parent + subagent streams positions the child cursor here the first time it mounts the child — so a merge that starts mid-session (resuming at a parent turn that is not the child's first) skips the child's pre-resume history, whose own message_sent markers are not on the merged stream and could otherwise never be ordered. Unrelated address space from the parent stream's offsets.
    */
   from_offset: number;
 }
 /**
- * This agent received a subagent's reply for one turn it dispatched.
- *
- * The CLOSE marker of the `[subagent_message_sent … subagent_reply_received]` bracket
- * (mirrors `SubagentMessageSent`'s correlation fields), published in-workflow by the
- * parent's `run_subagent_turn` once the activity returns and the agent (workflow) actually
- * holds the reply — for EVERY accepted child turn (`outcome` distinguishes success from an
- * accepted-but-errored turn, which still emitted its own `turn_end`), but never for a
- * pre-acceptance rejection. Carries no reply payload (that rides the child's own
- * `message_handler_end` event + the send-tool's `tool_end`); it is a thin
- * close/correlation signal a stream-merge uses to order a subagent's whole turn ahead of
- * the parent observing its reply.
+ * The parent received a reply or a failure for its dispatch.
  */
 export interface SubagentReplyReceived {
   type: "subagent_reply_received";
@@ -599,13 +578,11 @@ export interface SubagentReplyReceived {
    * The handler this reply answers (the same send_agent_message envelope 'type' as the opening SubagentMessageSent).
    */
   handler: string;
+  dispatch_id: string;
   /**
-   * The turn number ON THE SUBAGENT this reply closes — pairs with the opening SubagentMessageSent's subagent_turn, NOT the enclosing envelope's (parent's) turn_number.
+   * The accepted turn, if known.
    */
-  subagent_turn: number;
-  /**
-   * 'ok' if the child turn produced a reply; 'error' if it was accepted but then errored / produced no reply (it still emitted its own turn_end, so the bracket closes either way). Never published for a pre-acceptance rejection.
-   */
+  subagent_turn: number | null;
   outcome: "ok" | "error";
 }
 /**
@@ -946,9 +923,9 @@ export type AgentStreamItem =
   | SubagentStarted
   | SubagentStopped
   | SubagentMessageSent
+  | SubagentMessageDelivered
   | SubagentReplyReceived
   | SubagentStreamUnavailable
-  | AttemptSuperseded
   | ReplyDelta
   | ThoughtSummaryDelta
   | TextAnnotationDelta

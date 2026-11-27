@@ -88,9 +88,6 @@ export class AgentProjection {
   readonly #steeringMessages = new Map<string, string>();
   readonly #touchedMessages = new Set<string>();
   readonly #touchedStates = new Set<string>();
-  /** The deltas behind each text part, by message and part index, so a withdrawal removes only
-   *  its own deltas. An offset is there only for a frame read off a Stream. */
-  readonly #textDeltas = new Map<string, Map<number, { offset?: string; length: number }[]>>();
   #statusTouched = false;
   #infoTouched = true;
 
@@ -133,12 +130,16 @@ export class AgentProjection {
   }
 
   /** Point this agent's open turn with `subagentId` at the message the subagent ran for it. */
-  linkSubagentMessage(subagentId: string, subagentTurn: number, messageId: string): void {
+  linkSubagentMessage(
+    subagentId: string, dispatchId: string, subagentTurn: number, messageId: string,
+  ): void {
     const location = this.#subagentTurns.get(subagentId);
     if (!location) return;
     const part = this.#message(location.messageId)?.parts[location.index];
-    if (part?.type !== "subagent" || part.subagentTurn !== subagentTurn || part.messageId !== null) return;
-    this.#setPart(location.messageId, location.index, { ...part, messageId });
+    if (part?.type !== "subagent" || part.dispatchId !== dispatchId || part.messageId !== null) {
+      return;
+    }
+    this.#setPart(location.messageId, location.index, { ...part, subagentTurn, messageId });
   }
 
   /** Close (or mark unavailable) this agent's open turn with `subagentId`. */
@@ -277,14 +278,9 @@ export class AgentProjection {
         );
       }
       case "reply_delta":
-        return this.#appendText(id, "reply_delta", frame.data.text, offsetOf(frame));
+        return this.#appendText(id, "reply_delta", frame.data.text);
       case "thought_summary":
-        return this.#appendText(
-          id,
-          "thought_summary",
-          thoughtDeltaText(frame.data.delta),
-          offsetOf(frame)
-        );
+        return this.#appendText(id, "thought_summary", thoughtDeltaText(frame.data.delta));
       case "text_annotation":
         for (const annotation of frame.data.delta.annotations ?? []) {
           this.#append(id, { type: "text_annotation", annotation });
@@ -381,19 +377,19 @@ export class AgentProjection {
           agentKey: d.agent_key,
           workflowId: d.workflow_id,
           handler: d.handler,
-          subagentTurn: d.subagent_turn,
+          subagentTurn: null,
+          dispatchId: d.dispatch_id,
           status: "running",
           messageId: null
         });
       }
       case "subagent_reply_received":
         return this.closeSubagent(frame.data.subagent_id, frame.data.outcome);
+      case "subagent_message_delivered":
       case "subagent_started":
       case "subagent_stopped":
       case "subagent_stream_unavailable":
         return;
-      case "attempt_superseded":
-        return this.#withdraw(new Set(frame.data.withdrawn_offsets));
       case "state_snapshot": {
         const d = frame.data;
         this.states.set(d.state_id, { value: clone(d.value as JsonValue), version: d.version, error: null });
@@ -477,50 +473,13 @@ export class AgentProjection {
     this.#touchedMessages.add(message.id);
   }
 
-  #appendText(
-    id: string | null,
-    type: "reply_delta" | "thought_summary",
-    text: string,
-    offset?: string
-  ): void {
+  #appendText(id: string | null, type: "reply_delta" | "thought_summary", text: string): void {
     if (text === "") return;
     const message = this.#message(id);
     if (!message) return;
     const last = message.parts.at(-1);
     if (last?.type === type) this.#setPart(message.id, message.parts.length - 1, { type, text: last.text + text });
     else this.#append(message.id, { type, text });
-    let parts = this.#textDeltas.get(message.id);
-    if (!parts) this.#textDeltas.set(message.id, (parts = new Map()));
-    const index = message.parts.length - 1;
-    const deltas = parts.get(index) ?? [];
-    deltas.push({ offset, length: text.length });
-    parts.set(index, deltas);
-  }
-
-  /** A failed attempt's records are withdrawn: cut each of its deltas out of the text it went
-   *  into. Tool and subagent parts stay, since a retry reissues none of them. */
-  #withdraw(offsets: ReadonlySet<string>): void {
-    for (const [messageId, parts] of this.#textDeltas) {
-      const message = this.#message(messageId);
-      if (!message) continue;
-      for (const [index, deltas] of parts) {
-        if (!deltas.some((d) => d.offset !== undefined && offsets.has(d.offset))) continue;
-        const part = message.parts[index];
-        if (part?.type !== "reply_delta" && part?.type !== "thought_summary") continue;
-        let text = "";
-        let at = 0;
-        const kept = [];
-        for (const delta of deltas) {
-          const piece = part.text.slice(at, at + delta.length);
-          at += delta.length;
-          if (delta.offset !== undefined && offsets.has(delta.offset)) continue;
-          text += piece;
-          kept.push(delta);
-        }
-        parts.set(index, kept);
-        this.#setPart(messageId, index, { ...part, text });
-      }
-    }
   }
 
   #replaceLast<T extends MessagePart["type"]>(
@@ -647,14 +606,18 @@ export class SessionProjection {
       }
     }
     agent.apply(frame);
+    if (frame.event === "subagent_message_delivered" && frame.data.message_id !== null) {
+      const parentId = agent.info.parentId;
+      if (parentId !== null) {
+        this.agents.get(parentId)?.linkSubagentMessage(
+          data.agent_id, frame.data.dispatch_id, frame.data.subagent_turn, frame.data.message_id,
+        );
+      }
+    }
 
     if (frame.event === "message_accepted" && frame.data.message_id !== null) {
       const messageId = frame.data.message_id;
       if (agent === this.root) this.#settlePending(messageId);
-      const parentId = agent.info.parentId;
-      if (parentId !== null) {
-        this.agents.get(parentId)?.linkSubagentMessage(agent.info.agentId, frame.data.turn_number, messageId);
-      }
     }
   }
 
@@ -754,13 +717,6 @@ export class SessionProjection {
  * dumped, so its shape is the provider's: Gemini `{content: {text}}`, OpenAI `{delta}`,
  * Pydantic AI `{content}` or `{content_delta}`, Strands `{text}`.
  */
-/** The frame's own offset on a Stream of temporalio.common, which a withdrawal
- *  names. */
-function offsetOf(frame: AgentEventFrame): string | undefined {
-  const offset = frame.data.event_offset;
-  return typeof offset === "string" ? offset : undefined;
-}
-
 export function thoughtDeltaText(delta: JsonRecord): string {
   const asText = (value: unknown): string => (typeof value === "string" ? value : "");
   const content = delta.content;

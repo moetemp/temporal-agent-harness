@@ -1,12 +1,4 @@
-"""Which event-stream backend the test agents use, and a reader that works on both.
-
-With ``STREAMS_STORE=memory`` or ``redis`` the test agents pass ``stream=ContribStream()``, on
-that Store, and ``tests/conftest.py`` puts the Stream Store on every test client. ``redis`` needs
-a Redis at ``STREAMS_REDIS_URL``. The lane puts its keys under a prefix of its own,
-``STREAMS_KEY_PREFIX`` unless it is set, so two runs on one Redis never share keys. Without
-``STREAMS_STORE`` they pass ``stream=WorkflowStream()``, which a released SDK has. The Bazel
-build runs them that way.
-"""
+"""Use the same Store for test Workers and clients."""
 
 from __future__ import annotations
 
@@ -16,7 +8,9 @@ from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING, Any
 
 from temporalio.client import Client
-from temporalio.contrib.workflow_streams import WorkflowStream, WorkflowStreamClient
+from temporalio.contrib.workflow_streams import WorkflowStreamClient
+
+from temporal_agent_harness.harness.agent_workflow import WorkflowStreams
 
 from temporal_agent_harness.harness.agent_protocol import (
     AGENT_STATUS_QUERY,
@@ -46,8 +40,8 @@ def stream_store_options() -> dict[str, Any]:
     return {"stream_config": stream_config_from_env()}
 
 
-def agent_stream() -> WorkflowStream | ContribStream:
-    """The ``stream=`` choice of a test agent, which calls it from its ``__init__``.
+def agent_stream() -> WorkflowStreams | ContribStream:
+    """The ``stream_default=`` choice of a test agent, which calls it from its ``__init__``.
 
     ``ContribStream()`` on a Stream lane. Only a Stream lane has the Streams API to import.
     """
@@ -55,15 +49,7 @@ def agent_stream() -> WorkflowStream | ContribStream:
         from temporal_agent_harness.harness.contrib_stream import ContribStream
 
         return ContribStream()
-    return _OwnWorkflowStream().stream
-
-
-class _OwnWorkflowStream:
-    def __init__(self) -> None:
-        # ``WorkflowStream`` accepts only a caller named ``__init__``. The test agent's own
-        # ``__init__`` calls ``agent_stream``, so the stream is still built at workflow init.
-        self.stream = WorkflowStream()
-
+    return WorkflowStreams()
 
 async def turn_events(client: Client, workflow_id: str) -> AsyncIterator[AgentEvent]:
     """Yield ``workflow_id``'s own turn events from the beginning, tailing live."""
@@ -71,6 +57,8 @@ async def turn_events(client: Client, workflow_id: str) -> AsyncIterator[AgentEv
         AGENT_STATUS_QUERY, result_type=AgentStatus
     )
     if status.stream is None:
+        raise RuntimeError("The agent stream is not ready")
+    if status.stream.transport == "workflow_streams":
         stream = WorkflowStreamClient.create(client, workflow_id)
         async for item in stream.subscribe(
             topics=[TURN_EVENTS_TOPIC], from_offset=0, result_type=AgentEvent

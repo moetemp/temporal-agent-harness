@@ -22,13 +22,11 @@ import pytest_asyncio
 from temporalio import workflow
 from temporalio.client import (
     Client,
-    WorkflowExecutionStatus,
     WorkflowFailureError,
     WorkflowHistory,
-    WorkflowUpdateFailedError,
+    WorkflowUpdateStage,
 )
 from temporalio.contrib.pydantic import pydantic_data_converter
-from temporalio.contrib.workflow_streams import WorkflowStream
 from temporalio.exceptions import ActivityError, ApplicationError
 from temporalio.service import RPCError, RPCStatusCode
 from temporalio.testing import WorkflowEnvironment
@@ -38,28 +36,28 @@ from temporal_agent_harness.harness import agent
 from temporal_agent_harness.harness.agent_client import (
     AgentClient,
     AgentTurnError,
-    ResumePoint,
 )
 from temporal_agent_harness.harness.agent_protocol import (
-    SEND_SUBAGENT_MESSAGE_UPDATE,
     AgentConfig,
     AgentEvent,
     AgentEventType,
+    AGENT_STREAM_MEMO,
+    SEND_SUBAGENT_MESSAGE_UPDATE,
     AgentMessage,
-    AgentMessageReply,
-    AgentStream,
+    MessageResult,
+    SubagentMessage,
+    ContribStreamLocation,
     MidTurn,
     ReplyDelta,
-    SubagentDispatch,
-    SubagentMessage,
     TextMessage,
     TextReply,
     ToolApprovalPolicy,
 )
-from temporal_agent_harness.harness.agent_workflow import AgentWorkflowRunner
-from temporal_agent_harness.harness.stream_context import StreamBackend, TurnStreamContext
+from temporal_agent_harness.harness.agent_workflow import AgentWorkflowRunner, WorkflowStreams
+from temporal_agent_harness.harness.state import HarnessState
+from temporal_agent_harness.harness.stream_context import EventSink, StreamBackend
 from temporal_agent_harness.plugin import AgentHarnessPlugin
-from tests._streams import STORE, agent_stream
+from tests._streams import STORE, agent_stream, turn_events
 
 needs_a_stream = pytest.mark.skipif(STORE is None, reason="only a Stream on a Stream Store")
 
@@ -74,25 +72,10 @@ def _has_streams_api() -> bool:
 
 has_streams_api = _has_streams_api()
 
-# How many times each text went through ``flaky_tool``, so its first attempt can fail.
-_TOOL_ATTEMPTS: dict[str, int] = {}
-# The tags whose ``fail_task_once`` update already failed a Workflow Task.
-_FAILED_TASKS: set[str] = set()
-
-
-@agent.activity_tool_defn()
-async def flaky_tool(text: str) -> str:
-    """Fails its first attempt for each text, as a model call that hits a rate limit does."""
-    _TOOL_ATTEMPTS[text] = _TOOL_ATTEMPTS.get(text, 0) + 1
-    if _TOOL_ATTEMPTS[text] == 1:
-        raise RuntimeError("the first attempt fails")
-    return f"ok:{text}"
-
-
 def _runner(config: AgentConfig) -> AgentWorkflowRunner:
     return AgentWorkflowRunner(
         config,
-        stream=agent_stream(),
+        stream_default=agent_stream(),
         approval_policy_default=ToolApprovalPolicy.dangerously_skip_all(),
     )
 
@@ -142,16 +125,13 @@ class BackendParent:
             )
         try:
             out = await self._runner.run_subagent_turn(
-                self._child, "ask", {"text": message.text}
+                self._child,
+                "missing" if message.text == "reject" else "ask",
+                {"text": message.text},
             )
         except ActivityError as e:
             return TextReply(text=f"error:{getattr(e.cause, 'type', None)}:{e.cause}")
         return TextReply(text=out["text"])
-
-    @agent.accepts(mid_turn=MidTurn.ENQUEUE)
-    async def use_tool(self, message: TextMessage) -> TextReply:
-        """Run the flaky tool once."""
-        return TextReply(text=await self._runner.run_tool("t1", flaky_tool, message.text))
 
     @agent.accepts(mid_turn=MidTurn.ENQUEUE)
     async def echo(self, message: TextMessage) -> TextReply:
@@ -164,63 +144,37 @@ class BackendParent:
         status = self._runner._status.to_agent_status()
         return status.subagents[0].workflow_id if status.subagents else None
 
-    @workflow.update
-    async def fail_task_once(self, tag: str) -> None:
-        """Write a record, then fail the Workflow Task the first time, after the write."""
-        sink = self._runner._sink
-        before = sink.accepted_cursor()
-        self._runner._pub("", 0, ReplyDelta(text=tag))
-        await workflow.wait_condition(lambda: sink.accepted_cursor() != before)
-        if tag not in _FAILED_TASKS:
-            _FAILED_TASKS.add(tag)
-            raise RuntimeError("fail this Workflow Task")
+
+class SetupState(HarnessState):
+    ready: bool = False
 
 
+@agent.defn
+class SetupStateAgent:
+    first = agent.state(SetupState)
+    second = agent.state(SetupState)
 
-@workflow.defn
-class ContinuingAgent:
-    """Continues as new the first time it is closed, so a test reads both runs."""
-
-    @workflow.init
+    @agent.init
     def __init__(self, config: AgentConfig) -> None:
         self._runner = _runner(config)
+        self._ready = False
 
-    @workflow.run
-    async def run(self, config: AgentConfig) -> None:
-        await self._runner.run(self)
-        if config.stream is None:
-            workflow.continue_as_new(self._runner.continue_as_new_config(config))
+    @agent.setup
+    async def initialize(self) -> None:
+        with self.first.mutate() as state:
+            state.ready = True
+        await self._runner._sink.settled()
+        self._ready = True
 
-    @agent.accepts(mid_turn=MidTurn.ENQUEUE)
-    async def echo(self, message: TextMessage) -> TextReply:
-        """Answer at once."""
-        return TextReply(text=message.text)
-
-
-@workflow.defn
-class PlainContinuingAgent:
-    """Continues as new without ``continue_as_new_config``, so its next run counts from zero."""
-
-    @workflow.init
-    def __init__(self, config: AgentConfig) -> None:
-        self._runner = _runner(config)
-
-    @workflow.run
-    async def run(self, config: AgentConfig) -> None:
-        await self._runner.run(self)
-        if workflow.info().continued_run_id is None:
-            workflow.continue_as_new(config)
-
-    @agent.accepts(mid_turn=MidTurn.ENQUEUE)
-    async def echo(self, message: TextMessage) -> TextReply:
-        """Answer at once."""
-        return TextReply(text=message.text)
+    @workflow.query
+    def ready(self) -> bool:
+        return self._ready
 
 
 class _UnusedBackend(StreamBackend):
     """A backend that fails if an agent opens it."""
 
-    def open_sink(self) -> Any:
+    def open_sink(self, agent_id: str) -> EventSink:
         raise AssertionError("a subagent publishes where its parent does")
 
 
@@ -230,7 +184,7 @@ class OtherBackendChild:
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=_UnusedBackend(),
+            stream_default=_UnusedBackend(),
             approval_policy_default=ToolApprovalPolicy.dangerously_skip_all(),
         )
 
@@ -246,7 +200,7 @@ class WorkflowStreamsParent:
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=WorkflowStream(),
+            stream_default=WorkflowStreams(),
             approval_policy_default=ToolApprovalPolicy.dangerously_skip_all(),
         )
 
@@ -267,10 +221,11 @@ class RefusedWrite:
     @workflow.run
     async def run(self) -> str:
         from temporal_agent_harness.harness import contrib_stream
-        from temporal_agent_harness.harness.agent_protocol import AgentStream
 
-        ref = {"id": "missing:run1:agent_events"}
-        sink = contrib_stream.open_place(AgentStream(ref=ref, agent_id="a"))
+        place = ContribStreamLocation(
+            agent_id="a", ancestor_ids=[], stream_id="missing:run1:agent_events", store=STORE
+        )
+        sink = contrib_stream.open_place(place)
         event = AgentEvent(
             agent_id="a", turn_id="t", turn_number=1, timestamp=0.0, event=ReplyDelta(text="x")
         )
@@ -287,9 +242,11 @@ class BurstWriter:
     @workflow.run
     async def run(self, ref: dict[str, Any], first: int, second: int) -> str:
         from temporal_agent_harness.harness import contrib_stream
-        from temporal_agent_harness.harness.agent_protocol import AgentStream
 
-        sink = contrib_stream.open_place(AgentStream(ref=ref, agent_id="a"))
+        place = ContribStreamLocation(
+            agent_id="a", ancestor_ids=[], stream_id=ref["id"], store=ref["store"]
+        )
+        sink = contrib_stream.open_place(place)
         for n in range(first):
             sink.publish(_numbered_event(n))
         # The writer takes the first burst, and its append is in flight during the second.
@@ -316,14 +273,13 @@ async def client_and_queue():
         workflows=[
             BackendParent,
             BackendChild,
-            ContinuingAgent,
-            PlainContinuingAgent,
+            SetupStateAgent,
             WorkflowStreamsParent,
             OtherBackendChild,
             RefusedWrite,
             BurstWriter,
         ],
-        plugins=[AgentHarnessPlugin(tools=[flaky_tool])],
+        plugins=[AgentHarnessPlugin()],
         workflow_runner=UnsandboxedWorkflowRunner(),
     ):
         try:
@@ -365,7 +321,8 @@ def _reply(items: list[Any]) -> str:
     return next(
         item.event.output["text"]
         for item, _ in items
-        if isinstance(item, AgentEvent) and item.event.type == AgentEventType.MESSAGE_HANDLER_END
+        if isinstance(item, AgentEvent) and item.agent_id == items[0][0].agent_id
+        and item.event.type == AgentEventType.MESSAGE_HANDLER_END
     )
 
 
@@ -384,22 +341,24 @@ async def test_a_burst_of_workflow_events_keeps_its_order_in_one_append_at_a_tim
     client_and_queue,
 ):
     client, task_queue = client_and_queue
-    stream = await client.create_stream(id=f"burst-{uuid.uuid4()}", body_type=AgentEvent)
+    from temporal_agent_harness.harness.contrib_stream import StoredEvent
+
+    stream = await client.create_stream(id=f"burst-{uuid.uuid4()}", body_type=StoredEvent)
     ref = {"id": stream.ref.id, "store": stream.ref.store}
     async with asyncio.timeout(30):
-        cursor = await client.execute_workflow(
+        writer = await client.start_workflow(
             BurstWriter.run,
             args=[ref, 25, 15],
             id=f"BurstWriter-{uuid.uuid4()}",
             task_queue=task_queue,
         )
 
+        cursor = await writer.result()
+
     records = [record async for record in stream.iter_read_items()]
-    assert [record.body.event.text for record in records] == [str(n) for n in range(40)]
-    # Each append is one Local Activity, which writes as its own Producer. A burst is one append.
-    producers = [record.producer.id for record in records if record.producer is not None]
-    assert len(producers) == 40 and len(set(producers)) == 2
-    assert producers[:25] == [producers[0]] * 25
+    assert [record.body.event.event.text for record in records] == [str(n) for n in range(40)]
+    # Each of the two bursts should cost one Store call in workflow history.
+    assert len(_local_activity_types(await writer.fetch_history())) == 2
     assert cursor == records[-1].offset.hex()
 
 
@@ -415,14 +374,61 @@ async def test_a_repeated_update_id_streams_the_original_turn(client_and_queue):
     assert not any(isinstance(item, AgentTurnError) for item, _ in repeat)
 
 
+async def test_retried_subagent_update_returns_the_original_result(client_and_queue):
+    client, queue = client_and_queue
+    handle = await client.start_workflow(
+        BackendChild.run, AgentConfig(), id=f"dedup-{uuid.uuid4()}", task_queue=queue
+    )
+    dispatch = SubagentMessage(
+        message=AgentMessage(type="ask", payload={"text": "wait-for-join"}), dispatch_id="dispatch"
+    )
+    update = await handle.start_update(
+        SEND_SUBAGENT_MESSAGE_UPDATE,
+        dispatch,
+        id="parent-activity",
+        result_type=MessageResult,
+        wait_for_stage=WorkflowUpdateStage.ACCEPTED,
+    )
+    child = AgentClient(client, handle.id)
+    async with asyncio.timeout(10):
+        while not (await child.get_status()).turn_active:
+            await asyncio.sleep(0.01)
+        await child.submit_message("join", {"text": "fail"})
+        first = await update.result()
+        retry = await handle.execute_update(
+            SEND_SUBAGENT_MESSAGE_UPDATE, dispatch, id="parent-activity", result_type=MessageResult
+        )
+        assert first == retry and first.output == {"text": "ours"} and first.error is None
+        events = turn_events(client, handle.id)
+        delivered = []
+        try:
+            async for event in events:
+                if event.event.type == AgentEventType.SUBAGENT_MESSAGE_DELIVERED:
+                    delivered.append((event.event.dispatch_id, event.message_id))
+                if event.event.type == AgentEventType.TURN_END:
+                    break
+        finally:
+            await events.aclose()
+        assert delivered == [("dispatch", first.message_id)]
+
+
 async def test_a_subagent_answer_is_its_own_message_s_in_a_shared_turn(client_and_queue):
     client, task_queue = client_and_queue
     parent = await _start(client, task_queue)
-    reply = asyncio.create_task(_turn(parent, "delegate", "wait-for-join"))
+    pending = asyncio.create_task(_turn(parent, "delegate", "wait-for-join"))
     child = await _running_child(client, parent)
-    await AgentClient(client, child).submit_message("join", {"text": "fail"})
+    joined = await AgentClient(client, child).submit_message("join", {"text": "fail"})
+    items = await pending
 
-    assert _reply(await reply) == "ours"
+    assert _reply(items) == "ours"
+    failures = [
+        event for event, _ in items
+        if isinstance(event, AgentEvent)
+        and event.event.type == AgentEventType.MESSAGE_HANDLER_ERROR
+    ]
+    assert [(e.message_id, e.event.message) for e in failures] == [
+        (joined.message_id, "theirs blew up")
+    ]
 
 
 async def test_a_subagent_s_own_failure_fails_the_parent_s_call(client_and_queue):
@@ -436,6 +442,20 @@ async def test_a_subagent_s_own_failure_fails_the_parent_s_call(client_and_queue
     assert (parent_id, AgentEventType.SUBAGENT_REPLY_RECEIVED) in [
         (item.agent_id, item.event.type) for item, _ in items if isinstance(item, AgentEvent)
     ]
+
+
+async def test_a_rejected_subagent_message_closes_its_own_dispatch(client_and_queue):
+    client, queue = client_and_queue
+    parent = await _start(client, queue)
+    items = await _turn(parent, "delegate", "reject")
+    events = [item.event for item, _ in items if isinstance(item, AgentEvent)]
+    sent = next(e for e in events if e.type == AgentEventType.SUBAGENT_MESSAGE_SENT)
+    closed = next(e for e in events if e.type == AgentEventType.SUBAGENT_REPLY_RECEIVED)
+    assert closed.dispatch_id == sent.dispatch_id
+    assert closed.outcome == "error" and closed.subagent_turn is None
+    assert all(e.type != AgentEventType.SUBAGENT_MESSAGE_DELIVERED for e in events)
+    assert _reply(items).startswith("error:UnknownFunction:")
+    assert _reply(await _turn(parent, "delegate", "ok")) == "ours"
 
 
 async def test_a_terminated_subagent_ends_the_parent_s_call(client_and_queue):
@@ -458,26 +478,6 @@ async def test_a_subagent_closed_mid_turn_still_answers(client_and_queue):
     assert _reply(await reply) == "ours"
 
 
-async def test_only_the_parent_sends_send_subagent_message(client_and_queue):
-    client, task_queue = client_and_queue
-    target = await _start(client, task_queue)
-    status = await target.get_status()
-    forged = SubagentMessage(
-        message=AgentMessage(type="echo", payload={"text": "x"}),
-        dispatch=SubagentDispatch(
-            agent_key="child",
-            parent_stream_context=TurnStreamContext(
-                turn_id="t", turn_number=1, agent_id=status.agent_id
-            ),
-        ),
-    )
-    with pytest.raises(WorkflowUpdateFailedError) as raised:
-        await client.get_workflow_handle(target.workflow_id).execute_update(
-            SEND_SUBAGENT_MESSAGE_UPDATE, forged, result_type=AgentMessageReply
-        )
-    assert getattr(raised.value.cause, "type", None) == "NotTheParent"
-
-
 async def test_a_workflow_streams_parent_keeps_a_subagent_of_another_backend_on_its_stream(
     client_and_queue,
 ):
@@ -496,8 +496,7 @@ async def test_a_workflow_streams_parent_keeps_a_subagent_of_another_backend_on_
     assert any(event.agent_id != events[0].agent_id for event in events)
 
 
-@needs_a_stream
-async def test_a_subagent_turn_comes_between_its_markers_on_the_shared_stream(
+async def test_parent_and_child_publish_matching_dispatch_markers_in_order(
     client_and_queue,
 ):
     client, task_queue = client_and_queue
@@ -510,167 +509,21 @@ async def test_a_subagent_turn_comes_between_its_markers_on_the_shared_stream(
     child = [i for i, (agent_id, _) in enumerate(kinds) if agent_id != parent_id]
     assert child and sent < min(child) and max(child) < received
     assert kinds[max(child)][1] == AgentEventType.TURN_END
+    delivered = items[min(child)][0]
+    assert delivered.event.type == AgentEventType.SUBAGENT_MESSAGE_DELIVERED
+    assert delivered.message_id
+    assert delivered.event.dispatch_id == items[sent][0].event.dispatch_id
+    assert delivered.event.dispatch_id == items[received][0].event.dispatch_id
 
 
-@needs_a_stream
-async def test_a_retried_tool_withdraws_exactly_its_first_attempt(client_and_queue):
-    client, task_queue = client_and_queue
-    text = f"flaky-{uuid.uuid4()}"
-    items = await _turn(await _start(client, task_queue), "use_tool", text)
 
-    first = [
-        point.offset
-        for item, point in items
-        if item.event.type in (AgentEventType.TOOL_START, AgentEventType.TOOL_ERROR)
-    ][:2]
-    markers = [item for item, _ in items if item.event.type == AgentEventType.ATTEMPT_SUPERSEDED]
-    assert len(markers) == 1
-    # The marker's ``Superseded`` item shares an offset with the retry's first record, which a
-    # client tells apart by its offset, so the marker reports none.
-    assert [point.offset for item, point in items if item in markers] == [""]
-    assert markers[0].event.withdrawn_offsets == first
-    assert markers[0].agent_id == items[0][0].agent_id
-    assert _reply(items) == f"ok:{text}"
+def _tree_event(agent_id: str, *ancestors: str) -> Any:
+    from temporal_agent_harness.harness.contrib_stream import StoredEvent
 
-
-@needs_a_stream
-async def test_resuming_at_a_marker_keeps_the_record_it_shares_an_offset_with(
-    client_and_queue,
-):
-    client, task_queue = client_and_queue
-    agent_client = await _start(client, task_queue)
-    tag = f"retried-{uuid.uuid4()}"
-    await client.get_workflow_handle(agent_client.workflow_id).execute_update(
-        BackendParent.fail_task_once, tag
-    )
-
-    from temporal_agent_harness.harness.contrib_stream import read_turn_events
-
-    status = await agent_client.get_status()
-    assert status.stream is not None
-
-    async def read(after: str, deltas: int) -> list[Any]:
-        found = []
-        items = read_turn_events(
-            client, status.stream, workflow_id=agent_client.workflow_id, after=after
-        )
-        try:
-            async with asyncio.timeout(5):
-                async for item in items:
-                    found.append(item)
-                    kinds = [f.event.event.type for f in found]
-                    if kinds.count(AgentEventType.REPLY_DELTA) == deltas:
-                        break
-        except TimeoutError:
-            pass
-        finally:
-            await items.aclose()
-        return found
-
-    everything = await read("", deltas=2)
-    marker = next(
-        item for item in everything if item.event.event.type == AgentEventType.ATTEMPT_SUPERSEDED
-    )
-    after_marker = await read(marker.cursor, deltas=1)
-    # The rewritten record has the marker's offset, so a resume at the marker still gets it,
-    # and not the marker again.
-    assert [item.event.event.type for item in after_marker][:1] == [AgentEventType.REPLY_DELTA]
-    # A client tells events apart by their offsets, so the marker has none of its own.
-    assert marker.offset == "" and after_marker[0].offset
-
-
-@needs_a_stream
-async def test_attach_reads_through_continue_as_new(client_and_queue):
-    client, task_queue = client_and_queue
-    handle = await client.start_workflow(
-        ContinuingAgent.run,
-        AgentConfig(),
-        id=f"ContinuingAgent-{uuid.uuid4()}",
-        task_queue=task_queue,
-    )
-    agent_client = AgentClient(client, handle.id)
-    await _turn(agent_client, "echo", "before")
-    await handle.signal("close")
-    async with asyncio.timeout(30):
-        while (await handle.describe()).run_id == handle.result_run_id:
-            await asyncio.sleep(0.05)
-    await _turn(agent_client, "echo", "after")
-
-    stream = await agent_client.attach(on_item=lambda item, point: item)
-    async with asyncio.timeout(30):
-        texts = [
-            item.event.output["text"]
-            async for item in stream
-            if item.event.type == AgentEventType.MESSAGE_HANDLER_END
-        ]
-    assert texts == ["before", "after"]
-
-
-async def _continued(client: Client, handle: Any) -> None:
-    """Close the first run of a continuing agent, and wait for its next run."""
-    await handle.signal("close")
-    async with asyncio.timeout(30):
-        while (await handle.describe()).run_id == handle.result_run_id:
-            await asyncio.sleep(0.05)
-
-
-@needs_a_stream
-async def test_attach_after_a_plain_continue_as_new_streams_the_new_turns(client_and_queue):
-    """The next run counts ``seq`` from zero, so a saved point's ``seq`` tells nothing there."""
-    client, task_queue = client_and_queue
-    handle = await client.start_workflow(
-        PlainContinuingAgent.run,
-        AgentConfig(),
-        id=f"PlainContinuingAgent-{uuid.uuid4()}",
-        task_queue=task_queue,
-    )
-    agent_client = AgentClient(client, handle.id)
-    for text in ("one", "two", "three"):
-        turn = await _turn(agent_client, "echo", text)
-    saved = turn[-1][1].encode()
-    await _continued(client, handle)
-    await _turn(agent_client, "echo", "after")
-
-    stream = await agent_client.attach(on_item=lambda item, point: item, resume=saved)
-    async with asyncio.timeout(30):
-        texts = [
-            item.event.output["text"]
-            async for item in stream
-            if item.event.type == AgentEventType.MESSAGE_HANDLER_END
-        ]
-    assert texts == ["after"]
-
-
-@needs_a_stream
-async def test_the_first_send_after_continue_as_new_starts_past_the_earlier_turns(
-    client_and_queue,
-):
-    client, task_queue = client_and_queue
-    handle = await client.start_workflow(
-        ContinuingAgent.run,
-        AgentConfig(),
-        id=f"ContinuingAgent-{uuid.uuid4()}",
-        task_queue=task_queue,
-    )
-    agent_client = AgentClient(client, handle.id)
-    for text in ("one", "two"):
-        await _turn(agent_client, "echo", text)
-    await _continued(client, handle)
-
-    reply = await agent_client.submit_message("echo", {"text": "after"})
-    out = await _poll(_nexus_handler(client, task_queue), handle.id, reply.accepted_cursor)
-    accepted = [
-        event.event.payload["text"]
-        for event in (_payload_converter_event(item.data) for item in out.items)
-        if event.event.type == AgentEventType.MESSAGE_ACCEPTED
-    ]
-    assert reply.accepted_cursor and accepted == ["after"]
-
-
-def _tree_event(agent_id: str) -> AgentEvent:
-    return AgentEvent(
+    event = AgentEvent(
         agent_id=agent_id, turn_id="t", turn_number=1, timestamp=0.0, event=ReplyDelta(text="x")
     )
+    return StoredEvent(event=event, ancestor_ids=list(ancestors))
 
 
 @needs_a_stream
@@ -680,22 +533,50 @@ async def test_a_nexus_poll_gives_a_cursor_past_other_agents_records(client_and_
     from temporal_agent_harness.nexus_agent_adapter.generated import PollMessagesInput
 
     client, task_queue = client_and_queue
-    stream = await client.create_stream(id=f"tree-{uuid.uuid4()}", body_type=AgentEvent)
+    from temporal_agent_harness.harness.contrib_stream import StoredEvent
+
+    stream = await client.create_stream(id=f"tree-{uuid.uuid4()}", body_type=StoredEvent)
     root = await stream.append(_tree_event("root"))
     head = await stream.append(*[_tree_event("root-child") for _ in range(20)])
     assert root.last_offset and head.last_offset
-    place = AgentStream(ref={"id": stream.ref.id, "store": stream.ref.store}, agent_id="root")
+    place = ContribStreamLocation(
+        agent_id="root", ancestor_ids=[], stream_id=stream.ref.id, store=stream.ref.store
+    )
     out = await _nexus_handler(client, task_queue)._poll_stream(
         "gone",
         place,
         PollMessagesInput(
             session_id="gone",
             cursor=0,
-            stream_cursor=root.last_offset.hex(),
+            stream_cursor=f"contrib_stream@{root.last_offset.hex()}",
         ),
         timeout=1.0,
     )
-    assert out.items == [] and out.next_cursor == head.last_offset.hex()
+    assert out.items == [] and out.next_cursor == f"contrib_stream@{head.last_offset.hex()}"
+
+
+@needs_a_stream
+async def test_subtree_read_resumes_by_ancestry_without_a_dispatch_prefix(client_and_queue):
+    from temporal_agent_harness.harness.contrib_stream import StoredEvent, at_head, read_turn_events
+
+    client, _ = client_and_queue
+    stream = await client.create_stream(id=f"tree-{uuid.uuid4()}", body_type=StoredEvent)
+    first = await stream.append(_tree_event("a", "r"))
+    cursor = first.last_offset.hex()
+    place = ContribStreamLocation(
+        agent_id="a", ancestor_ids=["r"], stream_id=stream.ref.id, store=stream.ref.store
+    )
+    await stream.append(_tree_event("a-unrelated", "r"))
+    assert await at_head(client, place, cursor)
+    await stream.append(_tree_event("grandchild", "r", "a"))
+    assert not await at_head(client, place, cursor)
+    events = read_turn_events(client, place, workflow_id="gone", after=cursor, subtree=True)
+    try:
+        event = await anext(events)
+        assert event.event.agent_id == "grandchild" and not event.own
+        assert await at_head(client, place, event.cursor)
+    finally:
+        await events.aclose()
 
 
 @needs_a_stream
@@ -709,14 +590,18 @@ async def test_a_cursor_that_the_retention_passed_is_a_cursor_error(client_and_q
     client = Client(
         **{**lane.config(), "stream_config": StreamConfig(stores=[_short_retention_store()])}
     )
-    stream = await client.create_stream(id=f"tree-{uuid.uuid4()}", body_type=AgentEvent)
+    from temporal_agent_harness.harness.contrib_stream import StoredEvent
+
+    stream = await client.create_stream(id=f"tree-{uuid.uuid4()}", body_type=StoredEvent)
     first = await stream.append(_tree_event("root"))
     await stream.append(_tree_event("root"))
     assert first.last_offset
     # The Retention counts from the close, so the closed Stream expires a second later.
     await stream.close()
     await asyncio.sleep(1.5)
-    place = AgentStream(ref={"id": stream.ref.id, "store": stream.ref.store}, agent_id="root")
+    place = ContribStreamLocation(
+        agent_id="root", ancestor_ids=[], stream_id=stream.ref.id, store=stream.ref.store
+    )
     with pytest.raises(contrib_stream.TurnCursorError):
         await contrib_stream.check_turn_cursor(client, place, first.last_offset.hex())
     with pytest.raises(contrib_stream.TurnCursorError):
@@ -731,9 +616,13 @@ async def test_a_cursor_with_an_offset_of_the_wrong_length_is_a_cursor_error(cli
     from temporal_agent_harness.harness import contrib_stream
 
     client, _ = client_and_queue
-    stream = await client.create_stream(id=f"tree-{uuid.uuid4()}", body_type=AgentEvent)
+    from temporal_agent_harness.harness.contrib_stream import StoredEvent
+
+    stream = await client.create_stream(id=f"tree-{uuid.uuid4()}", body_type=StoredEvent)
     await stream.append(_tree_event("root"))
-    place = AgentStream(ref={"id": stream.ref.id, "store": stream.ref.store}, agent_id="root")
+    place = ContribStreamLocation(
+        agent_id="root", ancestor_ids=[], stream_id=stream.ref.id, store=stream.ref.store
+    )
     # A Store offset has at most 8 bytes, so a 16 byte one is no position on the Stream.
     cursor = "00" * 16
     with pytest.raises(contrib_stream.TurnCursorError):
@@ -746,31 +635,19 @@ async def test_a_cursor_with_an_offset_of_the_wrong_length_is_a_cursor_error(cli
 
 
 @needs_a_stream
-async def test_a_read_waits_for_a_create_in_flight_while_the_agent_runs(client_and_queue):
-    """A status names a root's Stream before its create returns, so a read can come first."""
+async def test_a_missing_declared_stream_is_unreadable_even_from_the_beginning(client_and_queue):
     from temporal_agent_harness.harness import contrib_stream
 
-    client, task_queue = client_and_queue
-    running = await _start(client, task_queue)
-    stream_id = f"tree-{uuid.uuid4()}"
-    place = AgentStream(ref={"id": stream_id, "store": None}, agent_id="root")
-    items = contrib_stream.read_turn_events(client, place, workflow_id=running.workflow_id)
-    first = asyncio.ensure_future(anext(items))
-    await asyncio.sleep(0.3)
-    assert not first.done()
-
-    stream = await client.create_stream(id=stream_id, body_type=AgentEvent)
-    await stream.append(_tree_event("root"))
-    async with asyncio.timeout(10):
-        item = await first
-    await items.aclose()
-    assert item.event.agent_id == "root"
-
-    # A Stream that never comes is one whose agent ended before its create.
-    gone = AgentStream(ref={"id": f"tree-{uuid.uuid4()}", "store": None}, agent_id="root")
-    async with asyncio.timeout(10):
-        ended = contrib_stream.read_turn_events(client, gone, workflow_id="gone")
-        assert [item async for item in ended] == []
+    client, _ = client_and_queue
+    place = ContribStreamLocation(
+        agent_id="root", ancestor_ids=[], stream_id=f"missing-{uuid.uuid4()}", store=STORE
+    )
+    with pytest.raises(contrib_stream.TurnCursorError):
+        await contrib_stream.check_turn_cursor(client, place, "")
+    with pytest.raises(contrib_stream.TurnCursorError):
+        await contrib_stream.at_head(client, place, "")
+    with pytest.raises(contrib_stream.TurnCursorError):
+        await anext(contrib_stream.read_turn_events(client, place, workflow_id="gone"))
 
 
 def _short_retention_store() -> Any:
@@ -810,15 +687,39 @@ async def test_attach_to_an_agent_terminated_mid_turn_ends(client_and_queue):
     assert AgentEventType.TURN_END not in [item.event.type for item in replayed]
 
 
+async def test_attach_replays_setup_patches_after_all_registration_snapshots(client_and_queue):
+    client, queue = client_and_queue
+    handle = await client.start_workflow(
+        SetupStateAgent.run,
+        AgentConfig(),
+        id=f"setup-state-{uuid.uuid4()}",
+        task_queue=queue,
+    )
+    agent = AgentClient(client, handle.id)
+    async with asyncio.timeout(10):
+        while not await handle.query(SetupStateAgent.ready):
+            await asyncio.sleep(0.01)
+        events = await agent.attach(on_item=lambda item, point: (item, point))
+        full = [entry async for entry in events]
+        assert [event.event.type for event, _ in full] == [
+            AgentEventType.STATE_SNAPSHOT,
+            AgentEventType.STATE_SNAPSHOT,
+            AgentEventType.STATE_PATCH,
+        ]
+        resumed = await agent.attach(
+            resume=full[1][1].encode(), on_item=lambda item, point: item
+        )
+        assert [event async for event in resumed] == [full[2][0]]
+
+
 async def test_attach_at_the_head_of_an_idle_agent_gives_nothing(client_and_queue):
-    """A point with no seq, such as a send's ``resume`` or a ``from_offset``, is caught up when
-    nothing was written past it, and the attach must not wait for the next turn."""
+    """An idle agent at the supplied resume point has nothing left to replay."""
     client, task_queue = client_and_queue
     agent_client = await _start(client, task_queue)
     turn = await _turn(agent_client, "echo", "hi")
 
     stream = await agent_client.attach(
-        on_item=lambda item, point: item, resume=ResumePoint(cursor=turn[-1][1].cursor).encode()
+        on_item=lambda item, point: item, resume=turn[-1][1].encode()
     )
     async with asyncio.timeout(10):
         assert [item async for item in stream] == []
@@ -840,7 +741,7 @@ def _nexus_handler(client: Client, task_queue: str) -> Any:
 async def _poll(handler: Any, workflow_id: str, cursor: str | None) -> Any:
     from temporal_agent_harness.nexus_agent_adapter.generated import PollMessagesInput
 
-    place = (await AgentClient(handler._client, workflow_id).get_status()).stream
+    place = await AgentClient(handler._client, workflow_id).get_stream_location()
     return await handler._poll_stream(
         workflow_id,
         place,
@@ -864,81 +765,6 @@ async def test_a_nexus_poll_gives_the_last_batch_before_it_says_closed(client_an
 
     assert first.items and not first.closed
     assert not then.items and then.closed
-
-
-@needs_a_stream
-async def test_a_later_nexus_poll_withdraws_what_an_earlier_one_gave(client_and_queue):
-    from temporal_agent_harness.harness.contrib_stream import read_turn_events
-    from temporal_agent_harness.nexus_agent_adapter.generated import (
-        SendAgentMessageInput,
-        SendAgentMessageInputPayload,
-    )
-
-    client, task_queue = client_and_queue
-    handler = _nexus_handler(client, task_queue)
-    session = f"BackendParent-{uuid.uuid4()}"
-    sent = await handler.send_agent_message(
-        SimpleNamespace(request_id=str(uuid.uuid4())),
-        SendAgentMessageInput(
-            session_id=session,
-            msg_type="use_tool",
-            payload=SendAgentMessageInputPayload(
-                additional_properties={"text": f"flaky-{uuid.uuid4()}"}
-            ),
-        ),
-    )
-    # The retry waits out the activity's backoff, so the poll that gives attempt 1 ends first.
-    polls: list[list[AgentEventType]] = []
-    markers: list[AgentEvent] = []
-    cursor = sent.stream_cursor
-    async with asyncio.timeout(30):
-        while AgentEventType.TURN_END not in sum(polls, []):
-            out = await _poll(handler, session, cursor)
-            events = [_payload_converter_event(item.data) for item in out.items]
-            polls.append([e.event.type for e in events])
-            markers += [e for e in events if e.event.type == AgentEventType.ATTEMPT_SUPERSEDED]
-            cursor = out.next_cursor
-
-    status = await AgentClient(client, session).get_status()
-    first: list[str] = []
-    items = read_turn_events(client, status.stream, workflow_id=session)
-    async with asyncio.timeout(30):
-        async for item in items:
-            if item.event.event.type in (AgentEventType.TOOL_START, AgentEventType.TOOL_ERROR):
-                first.append(item.offset)
-            if item.event.event.type == AgentEventType.TURN_END:
-                break
-    await items.aclose()
-
-    shown = next(i for i, kinds in enumerate(polls) if AgentEventType.TOOL_ERROR in kinds)
-    marked = next(i for i, kinds in enumerate(polls) if AgentEventType.ATTEMPT_SUPERSEDED in kinds)
-    assert shown < marked
-    assert markers[0].event.withdrawn_offsets == first[:2]
-
-
-@needs_a_stream
-async def test_the_nexus_poll_after_a_marker_does_not_give_it_again(client_and_queue, monkeypatch):
-    from temporal_agent_harness.nexus_agent_adapter import handler as nexus_handler
-
-    client, task_queue = client_and_queue
-    agent_client = await _start(client, task_queue)
-    await client.get_workflow_handle(agent_client.workflow_id).execute_update(
-        BackendParent.fail_task_once, f"retried-{uuid.uuid4()}"
-    )
-    handler = _nexus_handler(client, task_queue)
-
-    def kinds(out: Any) -> list[AgentEventType]:
-        return [_payload_converter_event(item.data).event.type for item in out.items]
-
-    everything = kinds(await _poll(handler, agent_client.workflow_id, None))
-    # End the first batch at the marker.
-    marker = everything.index(AgentEventType.ATTEMPT_SUPERSEDED)
-    monkeypatch.setattr(nexus_handler, "_STREAM_POLL_BATCH_LIMIT", marker + 1)
-    first = await _poll(handler, agent_client.workflow_id, None)
-    then = await _poll(handler, agent_client.workflow_id, first.next_cursor)
-
-    assert kinds(first)[-1] == AgentEventType.ATTEMPT_SUPERSEDED
-    assert AgentEventType.ATTEMPT_SUPERSEDED not in kinds(then)
 
 
 @needs_a_stream
@@ -980,15 +806,14 @@ def _payload_converter_event(data: str) -> AgentEvent:
     return event
 
 
-# The agents of histories/workflow_streams_subagent.json, a Workflow Streams session that a harness
-# without ``AgentEvent.seq`` recorded. A change to them breaks the replay.
+# Agents used by the Workflow Streams replay fixture.
 @agent.defn
 class ReplayChild:
     @agent.init
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=WorkflowStream(),
+            stream_default=WorkflowStreams(),
             approval_policy_default=ToolApprovalPolicy.dangerously_skip_all(),
         )
 
@@ -1004,7 +829,7 @@ class ReplayParent:
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=WorkflowStream(),
+            stream_default=WorkflowStreams(),
             approval_policy_default=ToolApprovalPolicy.dangerously_skip_all(),
         )
 
@@ -1021,8 +846,7 @@ class ReplayParent:
 
 
 async def test_a_recorded_workflow_streams_session_replays():
-    """A Workflow Streams session that a harness without ``AgentEvent.seq`` recorded replays on
-    this code, so an open session keeps running across the deploy."""
+    """Replay a recorded Workflow Streams session."""
     recorded = json.loads(
         (Path(__file__).parent / "histories" / "workflow_streams_subagent.json").read_text()
     )
@@ -1035,8 +859,9 @@ async def test_a_recorded_workflow_streams_session_replays():
         await replayer.replay_workflow(WorkflowHistory.from_json(f"wf-{name}", history))
 
 
-def _contrib_stream_choice() -> Any:
-    from temporal_agent_harness.harness.contrib_stream import ContribStream
+def _contrib_stream_choice() -> StreamBackend:
+    with workflow.unsafe.imports_passed_through():
+        from temporal_agent_harness.harness.contrib_stream import ContribStream
 
     return ContribStream()
 
@@ -1050,7 +875,7 @@ class ContribReplayChild:
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=_contrib_stream_choice(),
+            stream_default=_contrib_stream_choice(),
             approval_policy_default=ToolApprovalPolicy.dangerously_skip_all(),
         )
 
@@ -1066,7 +891,7 @@ class ContribReplayParent:
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=_contrib_stream_choice(),
+            stream_default=_contrib_stream_choice(),
             approval_policy_default=ToolApprovalPolicy.dangerously_skip_all(),
         )
 
@@ -1080,6 +905,29 @@ class ContribReplayParent:
         out = await self._runner.run_subagent_turn(handle, "ask", {"text": out["text"]})
         await self._runner.stop_subagent(handle)
         return TextReply(text=out["text"])
+
+
+@needs_a_stream
+async def test_sandboxed_child_publishes_to_its_parents_store(client_and_queue):
+    client, _ = client_and_queue
+    queue = f"sandbox-{uuid.uuid4()}"
+    async with Worker(
+        client,
+        task_queue=queue,
+        workflows=[ContribReplayParent, ContribReplayChild],
+        plugins=[AgentHarnessPlugin()],
+    ):
+        handle = await client.start_workflow(
+            ContribReplayParent.run, AgentConfig(), id=f"sandbox-{uuid.uuid4()}", task_queue=queue
+        )
+        items = await _turn(AgentClient(client, handle.id), "delegate", "hi")
+        assert _reply(items) == "child:child:hi"
+        delivered = [
+            e for e, _ in items if e.event.type == AgentEventType.SUBAGENT_MESSAGE_DELIVERED
+        ]
+        assert len(delivered) == 2 and all(e.agent_id != items[0][0].agent_id for e in delivered)
+        await handle.signal("close")
+        await handle.result()
 
 
 @needs_a_stream
@@ -1122,6 +970,142 @@ def _local_activity_types(history: WorkflowHistory) -> list[str]:
             [data] = marker.details["data"].payloads
             types.append(json.loads(data.data)["activity_type"])
     return types
+
+
+@needs_a_stream
+async def test_idle_attach_waits_for_publication_and_its_acknowledgment(client_and_queue):
+    from temporalio.client import StreamConfig
+    from temporalio.testing import MemoryStreamStore
+
+    class PausedAppend(MemoryStreamStore):
+        async def call_from_workflow(self, operation, request, options):
+            if operation != "AppendRecords" or not any(
+                json.loads(record.body.data)["event"]["event"]["type"] == "turn_end"
+                for record in request.records
+            ):
+                return await super().call_from_workflow(operation, request, options)
+
+            # Separate Store visibility from the workflow receiving its acknowledgment.
+            write = asyncio.Event()
+            ack = asyncio.Event()
+            workflow.set_signal_handler("write_batch", write.set)
+            workflow.set_signal_handler("ack_batch", ack.set)
+            await write.wait()
+            result = await super().call_from_workflow(operation, request, options)
+            await ack.wait()
+            return result
+
+    server_client, _ = client_and_queue
+    client = Client(**{
+        **server_client.config(),
+        "stream_config": StreamConfig(stores=[PausedAppend()]),
+    })
+    queue = f"pending-append-{uuid.uuid4()}"
+    async with asyncio.timeout(15), Worker(
+        client,
+        task_queue=queue,
+        workflows=[BackendParent],
+        plugins=[AgentHarnessPlugin()],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        agent = await _start(client, queue)
+        await agent.submit_message("echo", {"text": "answer"})
+        handle = client.get_workflow_handle(agent.workflow_id)
+        while (status := await agent.get_status()).turn_active or status.current_turn == 0:
+            await asyncio.sleep(0.01)
+        assert status.stream_pending
+
+        from temporalio.nexus.system.stream_service import StreamRef
+        from temporal_agent_harness.harness.stream_reader import ResumePoint
+
+        place = status.stream
+        ref = StreamRef(id=place.stream_id, store=place.store)
+        head = await client.get_stream(ref).describe()
+        cursor = head.last_offset.hex() if head.last_offset else ""
+        resume = ResumePoint("contrib_stream", cursor).encode()
+        visible = asyncio.Event()
+
+        def received(event, point):
+            if event.event.type == AgentEventType.TURN_END:
+                visible.set()
+            return event.event.type
+
+        events = await agent.attach(resume=resume, on_item=received)
+
+        async def collect():
+            return [kind async for kind in events]
+
+        tail = asyncio.create_task(collect())
+        try:
+            await handle.signal("write_batch")
+            await visible.wait()
+            assert (await agent.get_status()).stream_pending
+            assert not tail.done()
+        finally:
+            await handle.signal("ack_batch")
+        assert (await tail)[-1] == AgentEventType.TURN_END
+        assert not (await agent.get_status()).stream_pending
+        await handle.signal("close")
+        await handle.result()
+
+
+@needs_a_stream
+async def test_startup_waits_for_the_selected_store_before_admission(client_and_queue):
+    from temporalio.client import StreamConfig
+    from temporalio.testing import MemoryStreamStore
+
+    from temporal_agent_harness.harness.contrib_stream import read_turn_events
+
+    started = asyncio.Event()
+    available = asyncio.Event()
+
+    class PausedStore(MemoryStreamStore):
+        async def create_stream(self, request):
+            started.set()
+            await available.wait()
+            return await super().create_stream(request)
+
+    selected = PausedStore(name="selected")
+    other = MemoryStreamStore(name="other")
+    server_client, _ = client_and_queue
+    client = Client(**{
+        **server_client.config(),
+        "stream_config": StreamConfig(stores=[other, selected], store_selector=lambda _: selected),
+    })
+    queue = f"store-admission-{uuid.uuid4()}"
+    async with asyncio.timeout(15), Worker(
+        client,
+        task_queue=queue,
+        workflows=[BackendParent],
+        plugins=[AgentHarnessPlugin()],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        agent = await _start(client, queue)
+        handle = client.get_workflow_handle(agent.workflow_id)
+        await started.wait()
+        pending = asyncio.create_task(agent.submit_message("echo", {"text": "answer"}))
+        try:
+            description = await handle.describe()
+            assert await description.memo_value(AGENT_STREAM_MEMO, default=None) is None
+            assert not pending.done()
+        finally:
+            available.set()
+        reply = await pending
+        place = reply.stream
+        assert place.transport == "contrib_stream" and place.store == "selected"
+        assert await (await handle.describe()).memo_value(AGENT_STREAM_MEMO) == place.model_dump()
+        # The reader has a different default Store and only the recorded name can route the read.
+        reader = Client(**{
+            **client.config(),
+            "stream_config": StreamConfig(stores=[other, selected], store_selector=lambda _: other),
+        })
+        events = read_turn_events(reader, place, workflow_id=agent.workflow_id)
+        try:
+            assert (await anext(events)).event.event.type == AgentEventType.MESSAGE_ACCEPTED
+        finally:
+            await events.aclose()
+            await handle.signal("close")
+            await handle.result()
 
 
 @needs_a_stream
@@ -1179,82 +1163,22 @@ class _FailingDescribe:
         raise RPCError("describe failed", self._status, b"")
 
 
-class _UnansweredQuery:
-    """A client whose status query fails, of a workflow that has ``status``."""
+async def test_describe_keeps_the_reported_location_after_close(client_and_queue):
+    client, queue = client_and_queue
+    agent = await _start(client, queue)
+    reply = await agent.submit_message("echo", {"text": "one"})
+    status = await agent.get_status()
+    handle = client.get_workflow_handle(agent.workflow_id)
+    await handle.signal("close")
+    await handle.result()
 
-    def __init__(self, status: WorkflowExecutionStatus) -> None:
-        self._status = status
-
-    def get_workflow_handle(self, workflow_id: str, **options: Any) -> Any:
-        return self
-
-    def config(self, **options: Any) -> Any:
-        # The place found without a query names the client's Store and makes no call.
-        from temporalio.client import StreamConfig
-        from temporalio.testing import MemoryStreamStore
-
-        return {"stream_config": StreamConfig(stores=[MemoryStreamStore()])}
-
-    async def query(self, *args: Any, **kwargs: Any) -> Any:
-        raise RPCError("no worker answered", RPCStatusCode.DEADLINE_EXCEEDED, b"")
-
-    async def describe(self) -> Any:
-        info = SimpleNamespace(first_run_id="run1")
-        return SimpleNamespace(
-            status=self._status, raw_description=SimpleNamespace(workflow_execution_info=info)
-        )
-
-
-async def test_a_nexus_poll_of_a_closed_agent_that_answers_no_query_keeps_its_backend():
-    closed = _nexus_handler(_UnansweredQuery(WorkflowExecutionStatus.COMPLETED), "q")
-    running = _nexus_handler(_UnansweredQuery(WorkflowExecutionStatus.RUNNING), "q")
-    from temporal_agent_harness.nexus_agent_adapter.generated import PollMessagesInput
-
-    def poll(stream_cursor: str | None) -> Any:
-        return PollMessagesInput(session_id="wf", cursor=0, stream_cursor=stream_cursor)
-
-    assert await closed._stream_place("wf", poll(None)) is None
-    with pytest.raises(RPCError):
-        await running._stream_place("wf", poll(None))
-    if not has_streams_api:
-        pytest.skip("needs the SDK's Streams API")
-
-    place = await closed._stream_place("wf", poll("5"))
-    assert place is not None and place.owner() == ("wf", "run1")
-
-
-@needs_a_stream
-async def test_the_place_found_without_a_query_gives_the_agent_s_own_events(client_and_queue):
-    from temporal_agent_harness.harness.contrib_stream import read_turn_events, root_place
-
-    client, task_queue = client_and_queue
-    agent_client = await _start(client, task_queue)
-    await _turn(agent_client, "delegate", "hi")
-    status = await agent_client.get_status()
-    assert status.stream is not None
-    description = await client.get_workflow_handle(agent_client.workflow_id).describe()
-
-    first_run_id = description.raw_description.workflow_execution_info.first_run_id
-    place = root_place(client, agent_client.workflow_id, first_run_id)
-
-    async def own(place: Any) -> list[tuple[str, str]]:
-        found = []
-        items = read_turn_events(client, place, workflow_id=agent_client.workflow_id)
-        try:
-            async with asyncio.timeout(30):
-                async for item in items:
-                    found.append((item.event.agent_id, item.offset))
-                    if item.event.event.type == AgentEventType.TURN_END:
-                        break
-        finally:
-            await items.aclose()
-        return found
-
-    assert place.ref == status.stream.ref
-    # The subagent writes the same Stream, and the read leaves its events out.
-    reported = await own(status.stream)
-    assert reported == await own(place)
-    assert {agent_id for agent_id, _ in reported} == {status.agent_id}
+    declared = await (await handle.describe()).memo_value(AGENT_STREAM_MEMO)
+    assert status.stream == reply.stream
+    assert declared == reply.stream.model_dump(mode="json")
+    assert declared["agent_id"] == status.agent_id
+    assert declared["transport"] == ("contrib_stream" if STORE else "workflow_streams")
+    if STORE:
+        assert declared["store"] == STORE
 
 
 async def test_only_a_workflow_that_is_gone_ends_a_read():

@@ -260,7 +260,9 @@ describe("a subagent whose stream could not be read", () => {
   const marker = (workflowId, extra = {}) =>
     frame("subagent_stream_unavailable", { subagent_id: "s1", workflow_id: workflowId, reason: "gave up", ...extra });
   const reply = (outcome) =>
-    frame("subagent_reply_received", { subagent_id: "s1", workflow_id: "wf-a", subagent_turn: 1, outcome });
+    frame("subagent_reply_received", {
+      subagent_id: "s1", workflow_id: "wf-a", dispatch_id: "first", subagent_turn: 1, outcome
+    });
   const treeWith = (parentFrames, child = {}) => {
     const tree = buildAgentTreeGraph([
       {
@@ -268,7 +270,9 @@ describe("a subagent whose stream could not be read", () => {
         frames: [
           frame("turn_started", { user_message: "delegate", turn_number: 1 }),
           frame("subagent_started", { subagent_id: "s1", workflow_id: "wf-a", agent_key: "task" }),
-          frame("subagent_message_sent", { subagent_id: "s1", workflow_id: "wf-a", subagent_turn: 1 }),
+          frame("subagent_message_sent", {
+            subagent_id: "s1", workflow_id: "wf-a", dispatch_id: "first"
+          }),
           ...parentFrames
         ]
       },
@@ -319,7 +323,9 @@ describe("a subagent whose stream could not be read", () => {
 
   it("reads a reply as the latest turn's only", () => {
     const { boundary } = treeWith(
-      [reply("ok"), frame("subagent_message_sent", { subagent_id: "s1", workflow_id: "wf-a", subagent_turn: 2 }), marker("wf-a")],
+      [reply("ok"), frame("subagent_message_sent", {
+        subagent_id: "s1", workflow_id: "wf-a", dispatch_id: "second"
+      }), marker("wf-a")],
       { executionStatus: "RUNNING" }
     );
     assert.equal(boundary.data.state, "delegating", "turn 1's reply does not answer turn 2");

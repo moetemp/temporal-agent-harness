@@ -282,7 +282,7 @@ describe("observable state on a running agent", () => {
     const handle = await env.start("StateProbeAgent");
     const items: AgentEvent[] = [];
     for await (const [item] of await new AgentClient(env.client, handle.workflowId).attach({
-      fromOffset: 0,
+      resume: "",
     }))
       items.push(item);
     assert.deepStrictEqual(

@@ -29,7 +29,6 @@ from temporalio import workflow
 with workflow.unsafe.imports_passed_through():
     from tests._streams import agent_stream, turn_records
     import jsonpatch
-    import pytest
     import pytest_asyncio
     from temporalio.client import Client, WorkflowHandle
     from temporalio.contrib.pydantic import pydantic_data_converter
@@ -79,7 +78,7 @@ class StateProbeAgent:
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=agent_stream(),
+            stream_default=agent_stream(),
             approval_policy_default=ToolApprovalPolicy.dangerously_skip_all(),
         )
 
@@ -116,7 +115,7 @@ class EarlyStateProbeAgent:
             d.goal = "set before the runner existed"
         self._runner = AgentWorkflowRunner(
             config,
-            stream=agent_stream(),
+            stream_default=agent_stream(),
             approval_policy_default=ToolApprovalPolicy.dangerously_skip_all(),
         )
 

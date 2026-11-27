@@ -18,10 +18,12 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
-from temporalio.contrib.workflow_streams import WorkflowStreamItem
-
 import temporal_agent_harness.harness.stream_merge.cursor as cursor_mod
-from temporal_agent_harness.harness.agent_client import AgentClient, AgentTurnTimeout, ResumePoint
+from temporal_agent_harness.harness.agent_client import (
+    AgentClient,
+    AgentTurnTimeout,
+    ResumePoint,
+)
 from temporal_agent_harness.harness.agent_protocol import (
     TURN_EVENTS_TOPIC,
     AgentEvent,
@@ -30,6 +32,7 @@ from temporal_agent_harness.harness.agent_protocol import (
     AgentStateSnapshot,
     MessageDisposition,
     MessageHandlerEnd,
+    SubagentMessageDelivered,
     SubagentMessageSent,
     SubagentReplyReceived,
     SubagentStarted,
@@ -38,6 +41,7 @@ from temporal_agent_harness.harness.agent_protocol import (
     ToolStartEvent,
     TurnEnded,
     TurnStarted,
+    WorkflowStreamsLocation,
 )
 from temporal_agent_harness.harness.stream_merge import (
     Gates,
@@ -47,6 +51,8 @@ from temporal_agent_harness.harness.stream_merge import (
     select_live,
     select_replay,
 )
+from temporal_agent_harness.harness.stream_reader import stream_reader
+from temporalio.contrib.workflow_streams import WorkflowStreamItem
 
 # ---------------------------------------------------------------------------
 # Event builders
@@ -75,7 +81,9 @@ def _te(agent_id: str, turn: int) -> AgentEvent:
     return _ev(agent_id, turn, TurnEnded())
 
 
-def _ms(agent_id: str, parent_turn: int, *, child: str, child_turn: int, from_offset: int = 0) -> AgentEvent:
+def _ms(
+    agent_id: str, parent_turn: int, *, child: str, child_turn: int, from_offset: int = 0
+) -> AgentEvent:
     return _ev(
         agent_id,
         parent_turn,
@@ -84,13 +92,32 @@ def _ms(agent_id: str, parent_turn: int, *, child: str, child_turn: int, from_of
             agent_key="k",
             workflow_id=child,
             handler="f",
-            subagent_turn=child_turn,
+            dispatch_id=f"{child}-{child_turn}",
             from_offset=from_offset,
         ),
     )
 
 
-def _rr(agent_id: str, parent_turn: int, *, child: str, child_turn: int, outcome: str = "ok") -> AgentEvent:
+def _delivered(agent_id: str, turn: int, *, dispatch_id: str | None = None) -> AgentEvent:
+    return _ev(
+        agent_id,
+        turn,
+        SubagentMessageDelivered(
+            dispatch_id=dispatch_id or f"{agent_id}-{turn}",
+            subagent_turn=turn,
+        ),
+    )
+
+
+def _rr(
+    agent_id: str,
+    parent_turn: int,
+    *,
+    child: str,
+    child_turn: int | None,
+    outcome: str = "ok",
+    dispatch_id: str | None = None,
+) -> AgentEvent:
     return _ev(
         agent_id,
         parent_turn,
@@ -100,6 +127,7 @@ def _rr(agent_id: str, parent_turn: int, *, child: str, child_turn: int, outcome
             workflow_id=child,
             handler="f",
             subagent_turn=child_turn,
+            dispatch_id=dispatch_id or f"{child}-{child_turn}",
             outcome=outcome,  # type: ignore[arg-type]
         ),
     )
@@ -331,7 +359,7 @@ def assert_valid_merge(merged: list[AgentEvent], streams: dict[str, list[AgentEv
             for j, x in enumerate(merged)
             if isinstance(x.event, SubagentMessageSent)
             and x.event.workflow_id == child
-            and x.event.subagent_turn == t
+            and x.event.dispatch_id == m.event.dispatch_id
         ]
         assert opens, f"reply_received({child},{t}) has no matching message_sent"
         j = opens[0]
@@ -350,17 +378,23 @@ def assert_valid_merge(merged: list[AgentEvent], streams: dict[str, list[AgentEv
 # ---------------------------------------------------------------------------
 
 
-def test_open_gate_holds_child_until_message_sent_emitted():
+def test_open_gate_waits_for_matching_delivery():
     gates = Gates()
     child_ts = _ts("C", 1)
     # Child event is held until the parent's message_sent for that turn has been emitted.
     assert not gates.ready(is_child=True, source_workflow_id="C", ev=child_ts)
     mount = gates.on_emit(
-        is_child=False, source_workflow_id="P", ev=_ms("P", 1, child="C", child_turn=1, from_offset=7)
+        is_child=False,
+        source_workflow_id="P",
+        ev=_ms("P", 1, child="C", child_turn=1, from_offset=7),
     )
     # _ms stamps subagent_id = child[:6] ("C"); the mount carries it so a later give-up can label
     # the child even if it delivered no events of its own.
     assert mount == MountChild(workflow_id="C", from_offset=7, subagent_id="C")
+    assert not gates.ready(is_child=True, source_workflow_id="C", ev=child_ts)
+    delivered = _delivered("C", 1)
+    assert gates.ready(is_child=True, source_workflow_id="C", ev=delivered)
+    gates.on_emit(is_child=True, source_workflow_id="C", ev=delivered)
     assert gates.ready(is_child=True, source_workflow_id="C", ev=child_ts)
 
 
@@ -370,6 +404,7 @@ def test_close_gate_holds_reply_received_until_child_turn_end_emitted():
     rr = _rr("P", 1, child="C", child_turn=1)
     # reply_received waits for child C's turn_end to have been emitted.
     assert not gates.ready(is_child=False, source_workflow_id="P", ev=rr)
+    gates.on_emit(is_child=True, source_workflow_id="C", ev=_delivered("C", 1))
     gates.on_emit(is_child=True, source_workflow_id="C", ev=_te("C", 1))
     assert gates.ready(is_child=False, source_workflow_id="P", ev=rr)
 
@@ -420,6 +455,7 @@ def _parent_one_child_turn() -> dict[str, list[AgentEvent]]:
             _te("P", 1),
         ],
         "C": [
+            _delivered("C", 1),
             _ts("C", 1),
             _tool("C", 1, "c1", start=True),
             _tool("C", 1, "c1", start=False),
@@ -466,6 +502,7 @@ async def test_replay_is_deterministic():
     assert kinds == [
         ("P", AgentEventType.TURN_STARTED),
         ("P", AgentEventType.SUBAGENT_MESSAGE_SENT),
+        ("C", AgentEventType.SUBAGENT_MESSAGE_DELIVERED),
         ("C", AgentEventType.TURN_STARTED),
         ("C", AgentEventType.TOOL_START),
         ("C", AgentEventType.TOOL_END),
@@ -487,14 +524,16 @@ async def test_reused_subagent_two_turns_one_parent_turn(select):
             _ts("P", 1),
             _ms("P", 1, child="C", child_turn=1, from_offset=0),
             _rr("P", 1, child="C", child_turn=1),
-            _ms("P", 1, child="C", child_turn=2, from_offset=3),
+            _ms("P", 1, child="C", child_turn=2, from_offset=4),
             _rr("P", 1, child="C", child_turn=2),
             _te("P", 1),
         ],
         "C": [
+            _delivered("C", 1),
             _ts("C", 1),
             _reply("C", 1),
             _te("C", 1),
+            _delivered("C", 2),
             _ts("C", 2),
             _reply("C", 2),
             _te("C", 2),
@@ -518,8 +557,8 @@ async def test_two_concurrent_subagents_overlapping_brackets(select):
             _reply("P", 1),
             _te("P", 1),
         ],
-        "C": [_ts("C", 1), _reply("C", 1), _te("C", 1)],
-        "D": [_ts("D", 1), _reply("D", 1), _te("D", 1)],
+        "C": [_delivered("C", 1), _ts("C", 1), _reply("C", 1), _te("C", 1)],
+        "D": [_delivered("D", 1), _ts("D", 1), _reply("D", 1), _te("D", 1)],
     }
     merged = await _run_merge(streams, root="P", select=select)
     assert_valid_merge(merged, streams)
@@ -537,13 +576,14 @@ async def test_nested_grandchild_recursion(select):
             _te("P", 1),
         ],
         "C": [
+            _delivered("C", 1),
             _ts("C", 1),
             _ms("C", 1, child="G", child_turn=1),
             _rr("C", 1, child="G", child_turn=1),
             _reply("C", 1),
             _te("C", 1),
         ],
-        "G": [_ts("G", 1), _reply("G", 1), _te("G", 1)],
+        "G": [_delivered("G", 1), _ts("G", 1), _reply("G", 1), _te("G", 1)],
     }
     merged = await _run_merge(streams, root="P", select=select)
     assert_valid_merge(merged, streams)
@@ -600,15 +640,17 @@ async def test_send_message_resume_mounts_reused_child_at_from_offset():
             _rr("P", 1, child="C", child_turn=1),
             _te("P", 1),
             _ev("P", 2, TurnStarted(), turn_id=target),
-            _ms("P", 2, child="C", child_turn=2, from_offset=3),  # C turn 2 begins at child offset 3
+            _ms("P", 2, child="C", child_turn=2, from_offset=4),
             _rr("P", 2, child="C", child_turn=2),
             _ev("P", 2, TurnEnded(), turn_id=target),
         ],
         "C": [
-            _ts("C", 1),  # offset 0 — belongs to parent turn 1; must NOT be merged on resume
+            _delivered("C", 1),
+            _ts("C", 1),
             _reply("C", 1),  # offset 1
             _te("C", 1),  # offset 2
-            _ts("C", 2),  # offset 3 — where turn 2 begins (from_offset=3)
+            _delivered("C", 2),
+            _ts("C", 2),
             _reply("C", 2),  # offset 4
             _te("C", 2),  # offset 5
         ],
@@ -626,7 +668,7 @@ async def test_send_message_resume_mounts_reused_child_at_from_offset():
         root="P",
         select=select_replay,
         skip_until_turn_id=target,
-        root_from_offset=4,
+        root_from_offset=3,
         should_stop=stop_at_target_turn_end,
     )
     # No turn-1 events from either stream; child turn-2 events nested in their bracket.
@@ -634,12 +676,8 @@ async def test_send_message_resume_mounts_reused_child_at_from_offset():
     child_turns = {m.turn_number for m in merged if m.agent_id == "C"}
     assert child_turns == {2}
     # bracket validity for the C-turn-2 sub-slice
-    open_i = next(
-        i for i, m in enumerate(merged) if isinstance(m.event, SubagentMessageSent)
-    )
-    close_i = next(
-        i for i, m in enumerate(merged) if isinstance(m.event, SubagentReplyReceived)
-    )
+    open_i = next(i for i, m in enumerate(merged) if isinstance(m.event, SubagentMessageSent))
+    close_i = next(i for i, m in enumerate(merged) if isinstance(m.event, SubagentReplyReceived))
     child_positions = [i for i, m in enumerate(merged) if m.agent_id == "C"]
     assert all(open_i < i < close_i for i in child_positions)
 
@@ -672,9 +710,7 @@ def test_on_emit_returns_unmount_for_subagent_stopped():
     # The pure gate signals an unmount when a subagent_stopped is emitted (symmetric to the mount
     # on subagent_message_sent), so the engine can release that child's in-flight poll update.
     gates = Gates()
-    action = gates.on_emit(
-        is_child=False, source_workflow_id="P", ev=_stopped("P", 1, child="C")
-    )
+    action = gates.on_emit(is_child=False, source_workflow_id="P", ev=_stopped("P", 1, child="C"))
     assert action == UnmountChild(workflow_id="C")
 
 
@@ -692,7 +728,7 @@ async def test_child_cursor_unmounted_on_subagent_stopped(select):
             _stopped("P", 1, child="C"),
             _te("P", 1),
         ],
-        "C": [_ts("C", 1), _reply("C", 1), _te("C", 1)],
+        "C": [_delivered("C", 1), _ts("C", 1), _reply("C", 1), _te("C", 1)],
     }
     closes: list[str] = []
     merged = await _run_merge(
@@ -720,7 +756,7 @@ async def test_unreadable_child_does_not_crash_the_merge():
             _reply("P", 1),
             _te("P", 1),
         ],
-        "C": [_ts("C", 1), _reply("C", 1), _te("C", 1)],
+        "C": [_delivered("C", 1), _ts("C", 1), _reply("C", 1), _te("C", 1)],
     }
     merged = await _run_merge(
         streams,
@@ -739,7 +775,9 @@ async def test_unreadable_child_does_not_crash_the_merge():
     ]
     # No actual child turn DETAIL leaked (no C turn_started/reply/turn_end)...
     child_detail = [
-        m for m in merged if m.agent_id == "C" and m.event.type != AgentEventType.SUBAGENT_STREAM_UNAVAILABLE
+        m
+        for m in merged
+        if m.agent_id == "C" and m.event.type != AgentEventType.SUBAGENT_STREAM_UNAVAILABLE
     ]
     assert not child_detail
     # ...but exactly one non-fatal unavailable marker was surfaced for C (agent_id == its id).
@@ -793,21 +831,21 @@ async def test_dead_child_given_up_on_its_own_deadline_despite_chatty_sibling():
     # given up ~stall_grace after IT first blocked, regardless of D's chatter — so C's marker lands
     # BEFORE D's turn_end. We assert exactly that ordering (clock-free to check: an index comparison).
     d_turn = (
-        [_ts("D", 1)]
+        [_delivered("D", 1), _ts("D", 1)]
         + [_tool("D", 1, f"d{i}", start=True) for i in range(18)]  # 18 dripped progress events
         + [_reply("D", 1), _te("D", 1)]
     )
     streams = {
         "P": [
             _ts("P", 1),
-            _ms("P", 1, child="C", child_turn=1),   # C dispatched first → rr(C) precedes rr(D)
+            _ms("P", 1, child="C", child_turn=1),  # C dispatched first → rr(C) precedes rr(D)
             _ms("P", 1, child="D", child_turn=1),
-            _rr("P", 1, child="C", child_turn=1),    # gated on C (dead) — blocks the root cursor
-            _rr("P", 1, child="D", child_turn=1),    # behind rr(C) in parent order
+            _rr("P", 1, child="C", child_turn=1),  # gated on C (dead) — blocks the root cursor
+            _rr("P", 1, child="D", child_turn=1),  # behind rr(C) in parent order
             _reply("P", 1),
             _te("P", 1),
         ],
-        "C": [],                                     # dead: live_tail blocks forever
+        "C": [],  # dead: live_tail blocks forever
         "D": d_turn,
     }
     merged = await _run_merge(
@@ -815,18 +853,24 @@ async def test_dead_child_given_up_on_its_own_deadline_despite_chatty_sibling():
         root="P",
         select=select_replay,
         live_tail_workflows={"C"},
-        drip_workflows={"D": 0.02},   # D delivers every 20ms (< the 100ms grace)
+        drip_workflows={"D": 0.02},  # D delivers every 20ms (< the 100ms grace)
         stall_grace_seconds=0.1,
     )
     # D's full turn detail is preserved (the chatty sibling is never given up).
     assert [m.event.type for m in merged if m.agent_id == "D"][-1] == AgentEventType.TURN_END
     # Exactly one unavailable marker, for the dead child C.
-    markers = [i for i, m in enumerate(merged) if m.event.type == AgentEventType.SUBAGENT_STREAM_UNAVAILABLE]
+    markers = [
+        i
+        for i, m in enumerate(merged)
+        if m.event.type == AgentEventType.SUBAGENT_STREAM_UNAVAILABLE
+    ]
     assert len(markers) == 1 and merged[markers[0]].event.subagent_id == "C"
     # The dead child was given up on ITS OWN deadline: its marker lands BEFORE D's turn_end — not
     # deferred until D's drip went quiet (which the old shared-timer behavior would have done).
     d_turn_end_idx = next(
-        i for i, m in enumerate(merged) if m.agent_id == "D" and m.event.type == AgentEventType.TURN_END
+        i
+        for i, m in enumerate(merged)
+        if m.agent_id == "D" and m.event.type == AgentEventType.TURN_END
     )
     assert markers[0] < d_turn_end_idx, (
         "dead child C was not given up until sibling D went quiet — per-child deadline regressed"
@@ -844,7 +888,7 @@ async def test_child_that_ends_without_turn_end_releases_gate():
             _rr("P", 1, child="C", child_turn=1),
             _te("P", 1),
         ],
-        "C": [_ts("C", 1), _reply("C", 1)],  # ends before turn_end
+        "C": [_delivered("C", 1), _ts("C", 1), _reply("C", 1)],
     }
     merged = await _run_merge(streams, root="P", select=select_replay)
     assert [m.event.type for m in merged if m.agent_id == "P"] == [
@@ -854,7 +898,12 @@ async def test_child_that_ends_without_turn_end_releases_gate():
         AgentEventType.TURN_END,
     ]
     # C's available detail (turn_started, reply) still came through before it ran out.
-    assert [m.event.type for m in merged if m.agent_id == "C" and m.event.type != AgentEventType.SUBAGENT_STREAM_UNAVAILABLE] == [
+    assert [
+        m.event.type
+        for m in merged
+        if m.agent_id == "C" and m.event.type != AgentEventType.SUBAGENT_STREAM_UNAVAILABLE
+    ] == [
+        AgentEventType.SUBAGENT_MESSAGE_DELIVERED,
         AgentEventType.TURN_STARTED,
         AgentEventType.MESSAGE_HANDLER_END,
     ]
@@ -866,9 +915,7 @@ async def test_healthy_concurrent_child_is_not_given_up_under_stall_grace():
     # must NOT be given up on, even with a tiny grace — its turn_end arrives, the gate closes
     # normally, and NO unavailable marker is emitted.
     streams = _parent_one_child_turn()
-    merged = await _run_merge(
-        streams, root="P", select=select_replay, stall_grace_seconds=0.05
-    )
+    merged = await _run_merge(streams, root="P", select=select_replay, stall_grace_seconds=0.05)
     assert_valid_merge(merged, streams)
     assert not [m for m in merged if m.event.type == AgentEventType.SUBAGENT_STREAM_UNAVAILABLE]
 
@@ -879,9 +926,7 @@ async def test_unreadable_root_ends_merge_without_raising():
     streams = {
         "P": [_ts("P", 1), _reply("P", 1), _te("P", 1)],
     }
-    merged = await _run_merge(
-        streams, root="P", select=select_replay, fail_workflows={"P": 1}
-    )
+    merged = await _run_merge(streams, root="P", select=select_replay, fail_workflows={"P": 1})
     # Got the events before the failure, then a clean end (no raise).
     assert [m.event.type for m in merged] == [AgentEventType.TURN_STARTED]
 
@@ -895,9 +940,15 @@ def _three_turn_root() -> dict[str, list[AgentEvent]]:
     """A root with three back-to-back turns (no subagents), offsets 0..8."""
     return {
         "P": [
-            _ts("P", 1), _reply("P", 1), _te("P", 1),   # offsets 0,1,2
-            _ts("P", 2), _reply("P", 2), _te("P", 2),   # offsets 3,4,5
-            _ts("P", 3), _reply("P", 3), _te("P", 3),   # offsets 6,7,8
+            _ts("P", 1),
+            _reply("P", 1),
+            _te("P", 1),  # offsets 0,1,2
+            _ts("P", 2),
+            _reply("P", 2),
+            _te("P", 2),  # offsets 3,4,5
+            _ts("P", 3),
+            _reply("P", 3),
+            _te("P", 3),  # offsets 6,7,8
         ],
     }
 
@@ -908,9 +959,7 @@ async def test_resume_offset_advances_past_each_root_event():
     # under the no-skip policy). A subagent's own events would instead repeat the prior root value.
     streams = _three_turn_root()
     offsets: list[int] = []
-    merged = await _run_merge(
-        streams, root="P", select=select_replay, resume_offsets=offsets
-    )
+    merged = await _run_merge(streams, root="P", select=select_replay, resume_offsets=offsets)
     assert len(merged) == 9
     # Each root event at offset i hands back resume offset i+1.
     assert offsets == [1, 2, 3, 4, 5, 6, 7, 8, 9]
@@ -920,9 +969,7 @@ async def test_resume_from_offset_streams_only_events_after_it():
     # Resuming from offset 3 (start of turn 2) yields turns 2 and 3 — turn 1 is not re-sent. No
     # skip: the root simply starts at offset 3, which is turn 2's turn_started.
     streams = _three_turn_root()
-    merged = await _run_merge(
-        streams, root="P", select=select_replay, root_from_offset=3
-    )
+    merged = await _run_merge(streams, root="P", select=select_replay, root_from_offset=3)
     assert {e.turn_number for e in merged} == {2, 3}
     assert merged[0].event.type == AgentEventType.TURN_STARTED and merged[0].turn_number == 2
 
@@ -931,12 +978,13 @@ async def test_resume_mid_turn_streams_the_rest_of_that_turn_no_fast_forward():
     # The NON-AGGRESSIVE policy: a mid-turn resume offset (offset 4 = turn 2's reply) streams the
     # REST of turn 2 (reply, turn_end) and then turn 3 — it does NOT fast-forward past turn 2.
     streams = _three_turn_root()
-    merged = await _run_merge(
-        streams, root="P", select=select_replay, root_from_offset=4
-    )
+    merged = await _run_merge(streams, root="P", select=select_replay, root_from_offset=4)
     assert [e.event.type for e in merged] == [
-        AgentEventType.MESSAGE_HANDLER_END, AgentEventType.TURN_END,        # rest of turn 2 (from offset 4)
-        AgentEventType.TURN_STARTED, AgentEventType.MESSAGE_HANDLER_END, AgentEventType.TURN_END,  # turn 3
+        AgentEventType.MESSAGE_HANDLER_END,
+        AgentEventType.TURN_END,  # rest of turn 2 (from offset 4)
+        AgentEventType.TURN_STARTED,
+        AgentEventType.MESSAGE_HANDLER_END,
+        AgentEventType.TURN_END,  # turn 3
     ]
     assert [e.turn_number for e in merged] == [2, 2, 3, 3, 3]
 
@@ -948,25 +996,35 @@ async def test_resume_includes_subagent_dispatched_at_or_after_offset(select):
     # merges normally; C's turn-1 detail (dispatched before the offset) is not re-sent.
     streams = {
         "P": [
-            _ts("P", 1),                                              # 0
-            _ms("P", 1, child="C", child_turn=1, from_offset=0),     # 1
-            _rr("P", 1, child="C", child_turn=1),                    # 2
-            _te("P", 1),                                             # 3
-            _ts("P", 2),                                             # 4  (resume here)
-            _ms("P", 2, child="C", child_turn=2, from_offset=3),     # 5
-            _rr("P", 2, child="C", child_turn=2),                    # 6
-            _te("P", 2),                                             # 7
+            _ts("P", 1),  # 0
+            _ms("P", 1, child="C", child_turn=1, from_offset=0),  # 1
+            _rr("P", 1, child="C", child_turn=1),  # 2
+            _te("P", 1),  # 3
+            _ts("P", 2),  # 4  (resume here)
+            _ms("P", 2, child="C", child_turn=2, from_offset=4),  # 5
+            _rr("P", 2, child="C", child_turn=2),  # 6
+            _te("P", 2),  # 7
         ],
         "C": [
-            _ts("C", 1), _reply("C", 1), _te("C", 1),                # 0,1,2  (turn 1 — not re-sent)
-            _ts("C", 2), _reply("C", 2), _te("C", 2),                # 3,4,5  (turn 2)
+            _delivered("C", 1),
+            _ts("C", 1),
+            _reply("C", 1),
+            _te("C", 1),
+            _delivered("C", 2),
+            _ts("C", 2),
+            _reply("C", 2),
+            _te("C", 2),
         ],
     }
     merged = await _run_merge(streams, root="P", select=select, root_from_offset=4)
     assert all(e.turn_number == 2 for e in merged)
     assert {e.turn_number for e in merged if e.agent_id == "C"} == {2}
-    open_i = next(i for i, m in enumerate(merged) if m.event.type == AgentEventType.SUBAGENT_MESSAGE_SENT)
-    close_i = next(i for i, m in enumerate(merged) if m.event.type == AgentEventType.SUBAGENT_REPLY_RECEIVED)
+    open_i = next(
+        i for i, m in enumerate(merged) if m.event.type == AgentEventType.SUBAGENT_MESSAGE_SENT
+    )
+    close_i = next(
+        i for i, m in enumerate(merged) if m.event.type == AgentEventType.SUBAGENT_REPLY_RECEIVED
+    )
     child_pos = [i for i, m in enumerate(merged) if m.agent_id == "C"]
     assert child_pos and all(open_i < i < close_i for i in child_pos)
 
@@ -979,14 +1037,14 @@ async def test_resume_inside_subagent_turn_omits_that_subagent_but_parent_flows(
     # so the parent flows. No fast-forward, no marker (we never showed C's detail to "lose").
     streams = {
         "P": [
-            _ts("P", 1),                                              # 0
-            _ms("P", 1, child="C", child_turn=1, from_offset=0),     # 1
-            _tool("P", 1, "t", start=True),                          # 2  (resume here — mid C's turn)
-            _rr("P", 1, child="C", child_turn=1),                    # 3
-            _reply("P", 1),                                          # 4
-            _te("P", 1),                                             # 5
+            _ts("P", 1),  # 0
+            _ms("P", 1, child="C", child_turn=1, from_offset=0),  # 1
+            _tool("P", 1, "t", start=True),  # 2  (resume here — mid C's turn)
+            _rr("P", 1, child="C", child_turn=1),  # 3
+            _reply("P", 1),  # 4
+            _te("P", 1),  # 5
         ],
-        "C": [_ts("C", 1), _reply("C", 1), _te("C", 1)],
+        "C": [_delivered("C", 1), _ts("C", 1), _reply("C", 1), _te("C", 1)],
     }
     merged = await _run_merge(streams, root="P", select=select, root_from_offset=2)
     # Parent's whole tail from offset 2 flows; NO C events; NO unavailable marker.
@@ -1006,16 +1064,22 @@ async def test_redispatched_given_up_child_reenables_its_close_gate():
     # re-mount) — i.e. its turn-2 detail is properly nested, not bypassed.
     streams = {
         "P": [
-            _ts("P", 1),                                              # 0
-            _ms("P", 1, child="C", child_turn=1, from_offset=0),     # 1
-            _rr("P", 1, child="C", child_turn=1),                    # 2 (resume here — C never mounted)
-            _ms("P", 1, child="C", child_turn=2, from_offset=3),     # 3 (re-dispatch C)
-            _rr("P", 1, child="C", child_turn=2),                    # 4
-            _te("P", 1),                                             # 5
+            _ts("P", 1),  # 0
+            _ms("P", 1, child="C", child_turn=1, from_offset=0),  # 1
+            _rr("P", 1, child="C", child_turn=1),  # 2 (resume here — C never mounted)
+            _ms("P", 1, child="C", child_turn=2, from_offset=4),  # 3 (re-dispatch C)
+            _rr("P", 1, child="C", child_turn=2),  # 4
+            _te("P", 1),  # 5
         ],
         "C": [
-            _ts("C", 1), _reply("C", 1), _te("C", 1),                # 0,1,2 (turn 1 — never mounted)
-            _ts("C", 2), _reply("C", 2), _te("C", 2),                # 3,4,5 (turn 2 — mounts at 3)
+            _delivered("C", 1),
+            _ts("C", 1),
+            _reply("C", 1),
+            _te("C", 1),
+            _delivered("C", 2),
+            _ts("C", 2),
+            _reply("C", 2),
+            _te("C", 2),
         ],
     }
     merged = await _run_merge(streams, root="P", select=select_replay, root_from_offset=2)
@@ -1023,8 +1087,12 @@ async def test_redispatched_given_up_child_reenables_its_close_gate():
     # turn-2 bracket — proving the close gate works again after the give-up.
     assert {e.turn_number for e in merged if e.agent_id == "C"} == {2}
     # Find the SECOND message_sent / reply_received (turn 2) and assert C's events sit between them.
-    ms_positions = [i for i, m in enumerate(merged) if m.event.type == AgentEventType.SUBAGENT_MESSAGE_SENT]
-    rr_positions = [i for i, m in enumerate(merged) if m.event.type == AgentEventType.SUBAGENT_REPLY_RECEIVED]
+    ms_positions = [
+        i for i, m in enumerate(merged) if m.event.type == AgentEventType.SUBAGENT_MESSAGE_SENT
+    ]
+    rr_positions = [
+        i for i, m in enumerate(merged) if m.event.type == AgentEventType.SUBAGENT_REPLY_RECEIVED
+    ]
     open_i, close_i = ms_positions[-1], rr_positions[-1]
     child_pos = [i for i, m in enumerate(merged) if m.agent_id == "C"]
     assert child_pos and all(open_i < i < close_i for i in child_pos)
@@ -1055,6 +1123,7 @@ async def test_closing_send_message_stream_early_closes_the_merge():
         turn_id="P-t1",
         message_id="m1",
         disposition=MessageDisposition.OPENED,
+        stream=WorkflowStreamsLocation(agent_id="P"),
     )
     with patch.object(cursor_mod, "WorkflowStreamClient", fake):
         stream = client._turn(
@@ -1071,8 +1140,8 @@ async def test_closing_attach_stream_early_closes_the_merge():
     with patch.object(cursor_mod, "WorkflowStreamClient", fake):
         stream = client._attached(
             on_item=lambda item, _resume: item,
-            place=None,
-            resume=ResumePoint(),
+            reader=stream_reader(None, "P", WorkflowStreamsLocation(agent_id="P")),
+            resume=ResumePoint(transport="workflow_streams"),
             stall_grace_seconds=5.0,
         )
         await _first_then_close(stream)
@@ -1088,6 +1157,7 @@ async def test_send_message_timeout_closes_the_merge_and_yields_the_timeout():
         turn_id="P-t1",
         message_id="m1",
         disposition=MessageDisposition.OPENED,
+        stream=WorkflowStreamsLocation(agent_id="P"),
     )
     with patch.object(cursor_mod, "WorkflowStreamClient", fake):
         items = [
@@ -1098,3 +1168,63 @@ async def test_send_message_timeout_closes_the_merge_and_yields_the_timeout():
         ]
     assert isinstance(items[-1], AgentTurnTimeout)
     assert closes == ["P"]
+
+
+@pytest.mark.parametrize("select", [select_replay, select_live])
+async def test_joined_dispatch_reads_past_events_before_delivery(select):
+    streams = {
+        "P": [
+            _ts("P", 1),
+            _ms("P", 1, child="C", child_turn=1),
+            _rr("P", 1, child="C", child_turn=1),
+            _te("P", 1),
+        ],
+        "C": [
+            _ts("C", 1),
+            _tool("C", 1, "earlier", start=True),
+            _delivered("C", 1),
+            _reply("C", 1),
+            _te("C", 1),
+        ],
+    }
+    merged = await _run_merge(streams, root="P", select=select)
+    assert [event for event in merged if event.agent_id == "C"] == streams["C"][2:]
+    assert merged[-1] == streams["P"][-1]
+
+
+@pytest.mark.parametrize("select", [select_replay, select_live])
+@pytest.mark.parametrize("live_tail", [False, True])
+async def test_rejected_dispatch_closes_without_a_delivery(select, live_tail):
+    rejected = _rr("P", 1, child="C", child_turn=None, outcome="error", dispatch_id="C-1")
+    streams = {
+        "P": [
+            _ts("P", 1),
+            _ms("P", 1, child="C", child_turn=1),
+            rejected,
+            _te("P", 1),
+        ],
+        "C": [],
+    }
+    closes: list[str] = []
+    merged = await _run_merge(
+        streams,
+        root="P",
+        select=select,
+        closes=closes,
+        live_tail_workflows={"C"} if live_tail else set(),
+    )
+    assert merged == streams["P"]
+    assert closes == (["C"] if live_tail else [])
+
+
+def test_delivery_cannot_open_another_dispatch():
+    gates = Gates()
+    gates.on_emit(is_child=False, source_workflow_id="P", ev=_ms("P", 1, child="C", child_turn=1))
+    wrong_delivery = _delivered("C", 1, dispatch_id="another-dispatch")
+    assert not gates.ready(is_child=True, source_workflow_id="C", ev=wrong_delivery)
+    assert not gates.ready(is_child=True, source_workflow_id="C", ev=_ts("C", 1))
+
+    gates.on_emit(is_child=True, source_workflow_id="C", ev=_delivered("C", 1))
+    gates.on_emit(is_child=True, source_workflow_id="C", ev=_te("C", 1))
+    wrong_reply = _rr("P", 1, child="C", child_turn=1, dispatch_id="another-dispatch")
+    assert not gates.ready(is_child=False, source_workflow_id="P", ev=wrong_reply)

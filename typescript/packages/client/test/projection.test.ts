@@ -131,26 +131,6 @@ test("an agent's steering view holds only its latest turn, and keeps its identit
   assert.deepEqual([opened.queued, opened.claimed, opened.dropped], [[], [], []]);
 });
 
-test("a superseded attempt's deltas are cut out and the earlier text stays", () => {
-  const f = new Frames();
-  const a = { message_id: "a" };
-  const p = project([
-    f.make("message_accepted", { handler: "ask", payload: {}, disposition: "opened" }, a),
-    f.make("turn_started"),
-    f.make("message_handler_start", {}, a),
-    f.make("reply_delta", { text: "First call. ", event_offset: "1879862925380812801" }, a),
-    f.make("reply_delta", { text: "half an ans", event_offset: "1879862925380812802" }, a),
-    f.make("attempt_superseded", { withdrawn_offsets: ["1879862925380812802"] }),
-    f.make("reply_delta", { text: "Whole answer", event_offset: "1879862925380812803" }, a),
-    f.make("message_handler_end", { output: { text: "Whole answer" } }, a),
-    f.make("turn_end")
-  ]);
-
-  assert.deepEqual(p.root!.messages[0]!.parts, [
-    { type: "reply_delta", text: "First call. Whole answer" }
-  ]);
-});
-
 test("a queued message stays accepted until its handler starts", () => {
   const f = new Frames();
   const q = { message_id: "q", turn_number: 2 };
@@ -268,18 +248,21 @@ test("every subagent in the merged stream gets its own view, linked from the par
   const root = { message_id: "a" };
   const child = { agent_id: "root.s1", message_id: "c1", turn_number: 1 };
   const grandchild = { agent_id: "root.s1.g1", message_id: "g1", turn_number: 1 };
-  const sub = { subagent_id: "root.s1", agent_key: "researcher", workflow_id: "wf-s1", handler: "ask", subagent_turn: 1 };
-  const subsub = { subagent_id: "root.s1.g1", agent_key: "fetcher", workflow_id: "wf-g1", handler: "fetch", subagent_turn: 1 };
+  const sub = { dispatch_id: "d1", subagent_id: "root.s1", agent_key: "researcher",
+    workflow_id: "wf-s1", handler: "ask", subagent_turn: 1 };
+  const subsub = { dispatch_id: "d2", subagent_id: "root.s1.g1", agent_key: "fetcher",
+    workflow_id: "wf-g1", handler: "fetch", subagent_turn: 1 };
   const p = project([
     f.make("message_accepted", { handler: "ask", payload: {}, disposition: "opened" }, root),
     f.make("subagent_started", { subagent_id: "root.s1", agent_key: "researcher", workflow_id: "wf-s1" }, root),
     f.make("subagent_message_sent", { ...sub, from_offset: 0 }, root),
-    // The child's own turn, merged in after the parent asked for it.
+    f.make("subagent_message_delivered", { dispatch_id: "d1", subagent_turn: 1 }, child),
     f.make("message_accepted", { handler: "ask", payload: { text: "look it up" }, disposition: "opened" }, child),
     f.make("turn_started", {}, child),
     f.make("reply_delta", { text: "found it" }, child),
     // ...which itself drives a grandchild.
     f.make("subagent_message_sent", { ...subsub, from_offset: 0 }, child),
+    f.make("subagent_message_delivered", { dispatch_id: "d2", subagent_turn: 1 }, grandchild),
     f.make("message_accepted", { handler: "fetch", payload: {}, disposition: "opened" }, grandchild),
     f.make("message_handler_end", { output: { text: "page" } }, grandchild),
     f.make("subagent_reply_received", { ...subsub, outcome: "ok" }, child),
@@ -313,6 +296,7 @@ test("every subagent in the merged stream gets its own view, linked from the par
       workflowId: "wf-s1",
       handler: "ask",
       subagentTurn: 1,
+      dispatchId: "d1",
       status: "ok",
       messageId: "c1"
     }
@@ -323,7 +307,8 @@ test("every subagent in the merged stream gets its own view, linked from the par
 test("a stopped subagent, and one whose stream was lost, say so", () => {
   const f = new Frames();
   const root = { message_id: "a" };
-  const sub = { subagent_id: "root.s1", agent_key: "helper", workflow_id: "wf-s1", handler: "ask", subagent_turn: 1 };
+  const sub = { dispatch_id: "d1", subagent_id: "root.s1", agent_key: "helper",
+    workflow_id: "wf-s1", handler: "ask", subagent_turn: 1 };
   const p = project([
     f.make("message_accepted", { handler: "ask", payload: {}, disposition: "opened" }, root),
     f.make("subagent_message_sent", { ...sub, from_offset: 0 }, root),

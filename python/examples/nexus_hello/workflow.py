@@ -23,7 +23,6 @@ The agent only knows about them when listing tools via the MCP protocol.
 from __future__ import annotations
 
 from temporalio import workflow
-from temporalio.contrib.workflow_streams import WorkflowStream
 
 with workflow.unsafe.imports_passed_through():
     from agents import Agent as OpenAIAgent
@@ -40,7 +39,7 @@ with workflow.unsafe.imports_passed_through():
         TextReply,
         ToolApprovalPolicy,
     )
-    from temporal_agent_harness.harness.agent_workflow import AgentWorkflowRunner
+    from temporal_agent_harness.harness.agent_workflow import AgentWorkflowRunner, WorkflowStreams
 
 TASK_QUEUE = "nexus-hello"
 DEFAULT_MODEL = "gpt-5.1"
@@ -58,7 +57,7 @@ class NexusHelloAgentWorkflow:
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=WorkflowStream(),
+            stream_default=WorkflowStreams(),
             # Hello-world default: skip approvals.
             approval_policy_default=ToolApprovalPolicy.always_require_human_approval(),
         )

@@ -220,8 +220,8 @@ describe("frames outside the root's offset space must not manufacture one", () =
         subagent_id: "093b70",
         agent_key: "researcher",
         workflow_id: "wf-child",
-        function: "task_ask",
-        subagent_turn: 1,
+        handler: "task_ask",
+        dispatch_id: "dispatch",
         from_offset: 0
       }),
       modelStart(400, 1, CHILD),
@@ -231,7 +231,8 @@ describe("frames outside the root's offset space must not manufacture one", () =
         subagent_id: "093b70",
         agent_key: "researcher",
         workflow_id: "wf-child",
-        function: "task_ask",
+        handler: "task_ask",
+        dispatch_id: "dispatch",
         subagent_turn: 1,
         outcome: "ok"
       }),

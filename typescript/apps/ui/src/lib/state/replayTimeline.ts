@@ -64,6 +64,7 @@ export function replayTimelineBuilder(): (
   let scope = "";
   let observedBySubagentId = new Map<string, ReplayTimelineSubagent>();
   let parentTurnBySubagentTurn = new Map<string, number>();
+  let parentTurnByDispatch = new Map<string, number>();
   let timeline: ReplayTimelineEntry[] = [];
 
   return (session, frames, subagents, agentLabel) => {
@@ -74,10 +75,12 @@ export function replayTimelineBuilder(): (
       scope = nextScope;
       observedBySubagentId = new Map(subagents.map((agent) => [agent.subagentId, agent]));
       parentTurnBySubagentTurn = new Map();
+      parentTurnByDispatch = new Map();
       timeline = [];
     }
     for (let i = timeline.length; i < frames.length; i += 1) {
-      timeline.push(entryFor(session, frames[i]!, agentLabel, observedBySubagentId, parentTurnBySubagentTurn));
+      timeline.push(entryFor(session, frames[i]!, agentLabel, observedBySubagentId,
+        parentTurnBySubagentTurn, parentTurnByDispatch));
     }
 
     /* `?.` because `import.meta.env` is Vite's, and this function is also called
@@ -99,12 +102,20 @@ function entryFor(
   frame: AgentSseFrame,
   agentLabel: string,
   observedBySubagentId: Map<string, ReplayTimelineSubagent>,
-  parentTurnBySubagentTurn: Map<string, number>
+  parentTurnBySubagentTurn: Map<string, number>,
+  parentTurnByDispatch: Map<string, number>
 ): ReplayTimelineEntry {
   if (!("type" in frame.data)) {
     return { workflowId: session.workflow_id, role: "parent", label: agentLabel, frame };
   }
 
+  if (frame.event === "subagent_message_delivered") {
+    const parentTurn = parentTurnByDispatch.get(frame.data.dispatch_id);
+    if (parentTurn !== undefined) {
+      parentTurnBySubagentTurn.set(`${frame.data.agent_id}:${frame.data.subagent_turn}`,
+        parentTurn);
+    }
+  }
   const observedSubagent = observedBySubagentId.get(frame.data.agent_id);
   const parentTurnNumber =
     observedSubagent == null
@@ -120,7 +131,7 @@ function entryFor(
   if (frame.event === "subagent_message_sent") {
     const enclosingParentTurn =
       role === "subagent" && parentTurnNumber != null ? parentTurnNumber : frame.data.turn_number;
-    parentTurnBySubagentTurn.set(`${frame.data.subagent_id}:${frame.data.subagent_turn}`, enclosingParentTurn);
+    parentTurnByDispatch.set(frame.data.dispatch_id, enclosingParentTurn);
   }
   return {
     workflowId: observedSubagent?.workflowId ?? session.workflow_id,

@@ -24,7 +24,6 @@ from typing import Literal
 
 from pydantic import BaseModel
 from temporalio import workflow
-from temporalio.contrib.workflow_streams import WorkflowStream
 from temporalio.workflow import ActivityConfig
 
 with workflow.unsafe.imports_passed_through():
@@ -49,7 +48,11 @@ with workflow.unsafe.imports_passed_through():
         TextReply,
         ToolApprovalPolicy,
     )
-    from temporal_agent_harness.harness.agent_workflow import AgentWorkflowRunner, Injected
+    from temporal_agent_harness.harness.agent_workflow import (
+        AgentWorkflowRunner,
+        Injected,
+        WorkflowStreams,
+    )
 
     from examples.monty import activities, trip_board
     from examples.monty.ask_user import ask_user
@@ -122,7 +125,7 @@ class MontyChatAgentWorkflow:
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=WorkflowStream(),
+            stream_default=WorkflowStreams(),
             # Demo stance: require human approval for EVERY tool call that reaches the outside
             # world — both the `run_travel_code` tool and each travel host call the script makes
             # (search/book flights & hotels), since every call is dispatched through run_tool and

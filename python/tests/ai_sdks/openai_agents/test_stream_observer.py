@@ -313,11 +313,15 @@ def test_the_streaming_activity_input_gives_a_harness_token_its_stream_ref():
         stream_to: Required[typing.get_args(hint)[0]]
 
     wire = TypeAdapter(_StreamTo)
-    ref = {"id": "wf:run:agent_events", "store": "memory"}
-    context = TurnStreamContext(turn_id="t", turn_number=1, agent_id="a", ref=ref)
+    from temporal_agent_harness.harness.agent_protocol import ContribStreamLocation
+
+    location = ContribStreamLocation(
+        stream_id="wf:run:agent_events", store="memory", agent_id="a", ancestor_ids=[]
+    )
+    context = TurnStreamContext(turn_id="t", turn_number=1, agent_id="a", stream=location)
     token = h.TurnStreamToken(context=context, model="m")
 
     received = wire.validate_json(wire.dump_json({"stream_to": token}))["stream_to"]
 
-    assert isinstance(received, h.TurnStreamToken) and received.context.ref == ref
+    assert isinstance(received, h.TurnStreamToken) and received.context.stream == location
     assert wire.validate_json(b'{"stream_to": "events"}')["stream_to"] == "events"

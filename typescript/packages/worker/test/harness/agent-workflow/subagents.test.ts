@@ -3,11 +3,14 @@
 
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
+import { WorkflowUpdateStage } from "@temporalio/client";
 import type { AgentEvent } from "@temporalio/agent-harness/harness/agent-protocol";
 import type { AgentStreamOutput } from "../../../src/harness/agent-client.ts";
 import { assertMatch } from "../../match.ts";
-import { collect, one, replyText, send, startEnv, type TestEnv } from "../../support.ts";
-import { agentClient, status } from "./helpers.ts";
+import {
+  collect, eventually, one, replyText, send, startEnv, type TestEnv,
+} from "../../support.ts";
+import { agentClient, status, updateFailure } from "./helpers.ts";
 
 let env: TestEnv;
 before(async () => {
@@ -29,7 +32,6 @@ describe("subagents", () => {
     assertMatch(one(events, "subagent_message_sent"), {
       subagent_id: startedEv.subagent_id,
       handler: "echo",
-      subagent_turn: 1,
       from_offset: 0,
     });
     assertMatch(one(events, "subagent_reply_received"), {
@@ -78,6 +80,7 @@ describe("subagents", () => {
     assert.deepStrictEqual(
       child.map((m) => m.event.type),
       [
+        "subagent_message_delivered",
         "message_accepted",
         "turn_started",
         "message_handler_start",
@@ -117,4 +120,21 @@ describe("subagents", () => {
     );
     assert.deepStrictEqual(children, []);
   });
+});
+
+
+it("closing an agent rejects a queued subagent message", async () => {
+  const h = await env.start("MidTurnProbeAgent");
+  await send(h, "work", { text: "active" });
+  await eventually(async () => (await status(h)).turn_active);
+  const queued = await h.startUpdate("send_subagent_message", {
+    args: [{ dispatch_id: "queued", message: { type: "work", payload: { text: "waiting" } } }],
+    waitForStage: WorkflowUpdateStage.ACCEPTED,
+  });
+  await eventually(async () => (await status(h)).pending_turns.length === 1);
+  await h.signal("close");
+  await h.signal("release", "work");
+  const failure = await updateFailure(queued.result());
+  assert.equal(failure.type, "AgentClosed");
+  await h.result();
 });

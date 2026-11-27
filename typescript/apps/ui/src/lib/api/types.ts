@@ -1,24 +1,11 @@
 import type * as Protocol from "../../../../../packages/client/src/protocol";
 
 export type UnixEpochSeconds = number;
-// The encoded point a frame gives, to resume after that frame. It's opaque to the
-// browser, since only the provider that made the cursor inside it reads it.
+// Only the declared transport can interpret a resume point.
 export type ResumePoint = string;
 
-/**
- * One event's own offset. With the tree-unique `agent_id` this IDENTIFIES the
- * event. It is stable across redeliveries and distinct between two events of the
- * same agent, which is not true of `resume` (on Workflow Streams that one is a
- * root-stream point, the same for every event of a subagent's turn).
- *
- * A number in the log of the agent that published it, or a decimal string on a
- * Stream of temporalio.common, where an offset is too large for a number to keep
- * exact.
- * `SYNTHESIZED` when the server made the event up rather than reading it off a
- * log, so it has no durable coordinate to report. Absent entirely from mock
- * fixtures and from any server predating the field, which is why it is optional
- * on the envelope and every reader has to cope with it missing.
- */
+/** Use `agent_id` with this offset for deduplication. Child events can share a resume point.
+ * Brook offsets use strings because they can exceed JavaScript's exact integer range. */
 export type EventOffset = number | string;
 
 /** An event the server synthesized, which therefore has no `event_offset`. */
@@ -343,8 +330,6 @@ export interface AgentStatusResponse {
   pending_turns: PendingTurn[];
   /** Messages running inside the open turn — >1 when `accept` handlers have joined it. */
   turn_participants: number;
-  /** The `seq` of the newest event the agent published from workflow code. */
-  last_event_seq: number;
   pending_approvals: PendingApproval[];
   subagents: SubagentInfo[];
   approval_policy: ToolApprovalPolicy;
@@ -416,10 +401,6 @@ export type AgentEventData<TType extends AgentEventType> = (TType extends keyof 
   ? Omit<Payload<TType>, keyof Narrowed[TType]> & Narrowed[TType]
   : Payload<TType>) &
   AgentEventMetadata;
-
-/** Synthesized by the Stream reader when a failed attempt's records are withdrawn. It lists
- *  their offsets, and the envelope gives the agent that wrote them. */
-export type AttemptSupersededEvent = AgentEventData<"attempt_superseded">;
 
 export interface TextAnnotationDelta {
   annotations?: TextAnnotation[];

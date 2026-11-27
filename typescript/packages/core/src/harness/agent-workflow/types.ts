@@ -1,6 +1,7 @@
 import type { Duration } from "@temporalio/common";
 import type { z } from "zod";
-import type { AgentMessage, AutoApprovalCriteria, AutoModeEvaluator, MessageContext, MidTurn, Schema, ToolApprovalPolicy } from "../agent-protocol/index.ts";
+import type { MessageResult, AgentMessage, AutoApprovalCriteria, AutoModeEvaluator,
+  MessageContext, MidTurn, Schema, ToolApprovalPolicy } from "../agent-protocol/index.ts";
 import type { StateDecl } from "../state/index.ts";
 
 /** One `@agent.accepts`-style handler declaration: the static half, discoverable without a run. */
@@ -21,6 +22,7 @@ export type HandlerImpl<D extends HandlerDecl> = (
 
 
 export interface Admission {
+  result?: MessageResult | undefined;
   message: AgentMessage;
   turn_id: string;
   turn_number: number;

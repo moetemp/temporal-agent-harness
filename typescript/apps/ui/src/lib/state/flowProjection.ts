@@ -2217,7 +2217,7 @@ function agentGraphFold(foldOptions: AgentGraphOptions): AgentGraphFold {
       if (frame.event === "subagent_started") {
         s.subagentState = "started";
       } else if (frame.event === "subagent_message_sent") {
-        s.subagentState = `${frame.data.handler} → turn ${frame.data.subagent_turn}`;
+        s.subagentState = `${frame.data.handler} sent`;
       } else if (frame.event === "subagent_reply_received") {
         s.subagentState = `reply ${frame.data.outcome}`;
       } else if (frame.event === "subagent_stream_unavailable") {

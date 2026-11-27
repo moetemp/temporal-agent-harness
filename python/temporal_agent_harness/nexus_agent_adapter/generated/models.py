@@ -1785,8 +1785,8 @@ class PollMessagesInput:
     """
 
     stream_cursor: str | None = None
-    """Opaque cursor of an agent that uses temporalio.common Streams, from streamCursor or
-    next_cursor. Unset on Workflow Streams, which uses cursor.
+    """Tagged Brook resume point from streamCursor or next_cursor. Workflow Streams uses
+    cursor for its native poll Update.
     """
 
 
@@ -1952,9 +1952,7 @@ class PollMessagesOutput:
     """True only when the session had already ended and the batch has no items"""
 
     next_cursor: str | None = None
-    """Opaque cursor for the next pollMessages call on temporalio.common Streams. Unset on
-    Workflow Streams, which uses next_offset.
-    """
+    """Tagged Brook resume point for the next poll. Workflow Streams returns next_offset."""
 
 
 class _ProvideCallbackResultInputTransferTypeConverter(
@@ -2667,8 +2665,8 @@ class SendMessageOutput:
     """
 
     stream_cursor: str | None = None
-    """Opaque cursor to start the first pollMessages call from, on an agent that uses
-    temporalio.common Streams. Unset on Workflow Streams, which uses streamHeadOffset.
+    """Tagged Brook resume point for the first poll. Workflow Streams uses streamHeadOffset
+    for its native poll Update.
     """
 
 
@@ -2946,11 +2944,7 @@ class StreamItem:
     """
 
     offset: int
-    """Absolute position of this item in the stream, on Workflow Streams. 0 on
-    temporalio.common Streams, whose cursor is next_cursor. So a caller can't apply an
-    attempt_superseded event there, since its withdrawn_offsets name items by offsets
-    that this field doesn't give
-    """
+    """Workflow Streams position. Brook uses next_cursor and sets this field to zero."""
 
 
 class _SubagentInfoTransferTypeConverter(

@@ -22,7 +22,8 @@ from mcp import types
 from temporalio import workflow
 from temporalio.client import Client, WorkflowHandle
 from temporalio.contrib.pydantic import pydantic_data_converter
-from temporalio.contrib.workflow_streams import WorkflowStream, WorkflowStreamClient
+from temporalio.contrib.workflow_streams import WorkflowStreamClient
+from temporal_agent_harness.harness.agent_workflow import WorkflowStreams
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import UnsandboxedWorkflowRunner, Worker
 
@@ -103,7 +104,7 @@ class SteeringProbeAgent:
     def __init__(self, config: AgentConfig) -> None:
         self.runner = AgentWorkflowRunner(
             config,
-            stream=WorkflowStream(),
+            stream_default=WorkflowStreams(),
             approval_policy_default=ToolApprovalPolicy.dangerously_skip_all(),
         )
         self.steered = False
@@ -382,7 +383,7 @@ def test_steer_outside_a_message_handler_raises(monkeypatch):
     monkeypatch.setattr(aw.workflow, "uuid4", lambda: uuid.uuid4())
     runner = AgentWorkflowRunner(
         AgentConfig(),
-        stream=MagicMock(),
+        stream_default=MagicMock(),
         approval_policy_default=ToolApprovalPolicy.dangerously_skip_all(),
     )
     with pytest.raises(RuntimeError, match="within a message handler"):

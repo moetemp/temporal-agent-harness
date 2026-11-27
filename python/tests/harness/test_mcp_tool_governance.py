@@ -21,7 +21,6 @@ import asyncio
 import uuid
 from typing import Any, cast
 
-import pytest
 import pytest_asyncio
 from mcp import types
 from temporalio import workflow
@@ -112,7 +111,7 @@ class GatedMCPProbeAgent(_BaseMCPProbe):
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=agent_stream(),
+            stream_default=agent_stream(),
             approval_policy_default=ToolApprovalPolicy.always_require_human_approval(),
         )
         self._server_calls: list[Any] = []
@@ -131,7 +130,7 @@ class UngatedMCPProbeAgent(_BaseMCPProbe):
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=agent_stream(),
+            stream_default=agent_stream(),
             approval_policy_default=ToolApprovalPolicy.dangerously_skip_all(),
         )
         self._server_calls: list[Any] = []

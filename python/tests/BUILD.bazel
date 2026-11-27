@@ -54,6 +54,7 @@ py_library(
     imports = [".."],
     visibility = ["//python:__subpackages__"],
     deps = [
+        "//python/temporal_agent_harness/harness:agent_workflow",
         "//python/temporal_agent_harness/harness:contrib_stream",
         "//python/temporal_agent_harness/harness/agent_protocol:__init__",
         "@pypi//temporalio",

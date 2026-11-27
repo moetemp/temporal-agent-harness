@@ -1,5 +1,4 @@
 from temporalio import workflow
-from temporalio.contrib.workflow_streams import WorkflowStream
 
 with workflow.unsafe.imports_passed_through():
     from pydantic import BaseModel
@@ -7,7 +6,7 @@ with workflow.unsafe.imports_passed_through():
     from temporal_agent_harness.ai_sdks.typesafe_harness import HarnessTypeSafe
     from temporal_agent_harness.harness import agent
     from temporal_agent_harness.harness.agent_protocol import AgentConfig, ToolApprovalPolicy
-    from temporal_agent_harness.harness.agent_workflow import AgentWorkflowRunner
+    from temporal_agent_harness.harness.agent_workflow import AgentWorkflowRunner, WorkflowStreams
 
 
 class Classify(BaseModel):
@@ -27,7 +26,7 @@ class Classified(BaseModel):
 class TypeSafeHelloAgent:
     @agent.init
     def __init__(self, config: AgentConfig) -> None:
-        self._runner = AgentWorkflowRunner(config, stream=WorkflowStream(),
+        self._runner = AgentWorkflowRunner(config, stream_default=WorkflowStreams(),
             approval_policy_default=ToolApprovalPolicy.dangerously_skip_all())
         self._typesafe = HarnessTypeSafe(runner=self._runner)
 

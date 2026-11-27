@@ -7,6 +7,8 @@
 import { z } from "zod";
 
 export const SEND_AGENT_MESSAGE_UPDATE = "send_agent_message";
+export const SEND_SUBAGENT_MESSAGE_UPDATE = "send_subagent_message";
+export const AGENT_STREAM_MEMO = "agent_stream";
 export const TOOL_APPROVAL_UPDATE = "tool_approval";
 export const PROVIDE_CALLBACK_RESULT_UPDATE = "provide_callback_result";
 export const AGENT_STATUS_QUERY = "agent_status";
@@ -292,7 +294,20 @@ export type AutoModeEvaluator = ((ctx: AutoApprovalContext) => Promise<AutoAppro
 // Standardized agent input and messages
 // ---------------------------------------------------------------------------------------------
 
+export const AgentStreamSchema = z.discriminatedUnion("transport", [
+  z.object({ transport: z.literal("workflow_streams"), agent_id: z.string() }),
+  z.object({
+    transport: z.literal("contrib_stream"),
+    agent_id: z.string(),
+    stream_id: z.string(),
+    store: z.string(),
+    ancestor_ids: z.array(z.string()),
+  }),
+]);
+export type AgentStream = z.output<typeof AgentStreamSchema>;
+
 export const AgentConfigSchema = z.object({
+  stream: AgentStreamSchema.nullish().transform((v) => v ?? null),
   approval_policy: ToolApprovalPolicySchema.nullish().transform((v) => v ?? null),
   auto_approval_criteria: AutoApprovalCriteriaSchema.nullish().transform((v) => v ?? null),
   agent_id: z
@@ -342,12 +357,28 @@ export interface MessageContext {
   message_id: string;
 }
 
+export const SubagentDispatchSchema = z.object({
+  message: AgentMessageSchema,
+  dispatch_id: z.string(),
+});
+
+export interface MessageResult {
+  message_id: string;
+  turn_id: string;
+  turn_number: number;
+  output: Record<string, unknown> | null;
+  error: string | null;
+  stream_offset: number;
+}
+
 export interface AgentMessageReply {
   turn_number: number;
   turn_id: string;
   message_id: string;
   disposition: MessageDisposition;
   accepted_offset: number;
+  accepted_cursor: string;
+  stream: AgentStream;
 }
 
 export const ToolApprovalDecisionSchema = z.object({
@@ -416,9 +447,8 @@ export interface AgentStatus {
   current_turn: number;
   turn_active: boolean;
   turn_participants: number;
-  /** The `AgentEvent.seq` of the newest event the agent published from workflow code. A client
-   *  that has seen it while the agent is idle has caught up. */
-  last_event_seq: number;
+  stream: AgentStream;
+  stream_pending: boolean;
   pending_turns: PendingTurn[];
   pending_approvals: PendingApproval[];
   pending_callbacks: PendingCallback[];
