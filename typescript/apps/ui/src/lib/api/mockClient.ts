@@ -16,6 +16,7 @@ import type {
   OKFGraph,
   OKFGraphRequest,
   RegisterAgentsResponse,
+  ResumeOffset,
   Session,
   SessionsPage,
   SubmitMessageResponse,
@@ -264,9 +265,10 @@ export class MockAgentApi implements AgentApi {
 
   async *attach(
     sessionId: WorkflowId,
-    fromOffset = 0,
+    fromOffset: ResumeOffset = 0,
     signal?: AbortSignal
   ): AsyncIterable<AgentSseFrame> {
+    if (typeof fromOffset !== "number") throw new Error("Mock streams use numeric offsets.");
     const stream = this.#scenario.streams?.[sessionId] ?? this.#scenario.frames;
     if (stream === "silent") {
       await new Promise<void>((resolve) => signal?.addEventListener("abort", () => resolve(), { once: true }));
@@ -279,8 +281,10 @@ export class MockAgentApi implements AgentApi {
     const durable = Number(globalThis.sessionStorage?.getItem(durableKey)) || 0;
     for (const [index, item] of stream.entries()) {
       if (signal?.aborted) return;
-      if (item.data.resume_offset <= fromOffset) continue;
-      const replay = index < instant || item.data.resume_offset <= durable;
+      const offset = item.data.resume_offset;
+      if (typeof offset !== "number") throw new Error("Mock streams use numeric offsets.");
+      if (offset <= fromOffset) continue;
+      const replay = index < instant || offset <= durable;
       /* A backfill lands in network-sized chunks, not one macrotask per frame. */
       if (!replay) await sleep(this.#scenario.liveIntervalMs ?? 40);
       else if (index % 100 === 0) await sleep(0);
@@ -299,7 +303,9 @@ export class MockAgentApi implements AgentApi {
         continue;
       }
       next += 1;
-      if (item.data.resume_offset > fromOffset) yield item;
+      if (typeof item.data.resume_offset === "number" && item.data.resume_offset > fromOffset) {
+        yield item;
+      }
     }
   }
 

@@ -359,6 +359,12 @@ keeps that churn from reaching you unannounced — so pin, and upgrade deliberat
 to try out new Agent Kit capabilities.
 
 
+## Event streaming
+
+Brook is the Python runner default when `stream` is omitted. It requires a configured
+Stream Store. Pass `stream=WorkflowStream()` to use Workflow Streams.
+See [backend setup and resume](../docs/guides/brook.md).
+
 ## A taste
 
 ```python

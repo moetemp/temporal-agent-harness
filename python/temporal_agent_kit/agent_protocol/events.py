@@ -23,7 +23,7 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Annotated, Any, Generic, Literal, TypeVar
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, PrivateAttr, model_validator
 
 from temporal_agent_kit.agent_protocol.agent_interface import (
     AutoApprovalVerdict,
@@ -896,7 +896,7 @@ class SubagentMessageSent(StreamEvent[Literal[AgentEventType.SUBAGENT_MESSAGE_SE
         "Several dispatches in one parent turn share that envelope turn_number but get distinct "
         "subagent_turn values; pairs with the turn_number on the subagent's OWN stream events."
     )
-    from_offset: int = Field(
+    from_offset: int | str = Field(
         default=0,
         description="The offset in the SUBAGENT's OWN stream at which this turn's events begin "
         "(the child stream position the parent resumes consumption from for this turn). A client "
@@ -1216,6 +1216,7 @@ class AgentEvent(BaseModel):
     """
 
     model_config = ConfigDict(frozen=True)
+    _stream_offset: int | str | None = PrivateAttr(default=None)
 
     agent_id: str = Field(
         description="The short, TREE-UNIQUE id of the agent that PUBLISHED this event "

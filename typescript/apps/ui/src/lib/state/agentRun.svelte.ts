@@ -6,6 +6,7 @@ import type {
   AgentSseFrame,
   AgentStatusResponse,
   SubmitMessageResponse,
+  ResumeOffset,
   ToolId,
   WorkflowExecutionState
 } from "$lib/api/types";
@@ -203,7 +204,8 @@ export function frameKey(frame: AgentSseFrame): string {
   if (
     "event_offset" in frame.data &&
     "agent_id" in frame.data &&
-    typeof frame.data.event_offset === "number" &&
+    (typeof frame.data.event_offset === "number" ||
+      typeof frame.data.event_offset === "string") &&
     frame.data.event_offset !== SYNTHESIZED
   ) {
     return `${frame.data.agent_id}|${frame.data.event_offset}`;
@@ -212,6 +214,13 @@ export function frameKey(frame: AgentSseFrame): string {
   delete identityData.resume_offset;
   delete identityData.event_offset;
   return `${frame.event}|${JSON.stringify(identityData)}`;
+}
+
+// Opaque offsets cannot be compared, so the active stream's order determines progress.
+function latestResumeOffset(current: ResumeOffset, next: ResumeOffset): ResumeOffset {
+  if (typeof next === "string") return next;
+  if (typeof current === "string") return current;
+  return Math.max(current, next);
 }
 
 /**
@@ -306,7 +315,7 @@ export class AgentRunController {
   /** The session the address bar named at load that the session manager doesn't list, until a
    *  session opens or the reader dismisses it. */
   missingLinkedSession = $state<string | null>(null);
-  lastResumeOffset = $state(0);
+  lastResumeOffset = $state<ResumeOffset>(0);
   #streamVersion = 0;
   #connectionVersion = 0;
   #sendVersion = 0;
@@ -358,7 +367,7 @@ export class AgentRunController {
    */
   #awaitingMessages = new Set<string>();
   #interfaceRequests = new Set<string>();
-  #workflowResumeOffsets = new Map<string, number>();
+  #workflowResumeOffsets = new Map<string, ResumeOffset>();
   /** Subagent turns the open parent stream bracketed, by child: the merge has them mounted. */
   #mergedTurns = new Map<string, number>();
   #workflowAttachAbort = new Map<string, AbortController>();
@@ -906,7 +915,7 @@ export class AgentRunController {
     this.#applyWorkflowExecutionState(state);
   }
 
-  #resumeOffsetForWorkflow(workflowId: string): number {
+  #resumeOffsetForWorkflow(workflowId: string): ResumeOffset {
     if (workflowId === this.session?.workflow_id) return this.lastResumeOffset;
     return this.#workflowResumeOffsets.get(workflowId) ?? 0;
   }
@@ -1516,7 +1525,7 @@ export class AgentRunController {
     const isCurrentStream = (): boolean =>
       streamVersion === this.#streamVersion &&
       this.session?.workflow_id === session.workflow_id;
-    let offset = Math.max(0, fromOffset);
+    let offset = typeof fromOffset === "number" ? Math.max(0, fromOffset) : fromOffset;
     let attempt = 0;
     try {
       while (isCurrentStream()) {
@@ -1624,7 +1633,7 @@ export class AgentRunController {
             await this.#waitForNewTurn(session.workflow_id, status?.current_turn, signal);
             if (signal.aborted) break;
             attempt = 0;
-            offset = Math.max(offset, this.lastResumeOffset);
+            offset = latestResumeOffset(offset, this.lastResumeOffset);
             continue;
           }
         }
@@ -1636,7 +1645,7 @@ export class AgentRunController {
            having sent it. An offset past the end answers 200 and then hangs
            open forever, so inventing one trades a quiet console for a wedged
            one. */
-        offset = Math.max(offset, this.lastResumeOffset);
+        offset = latestResumeOffset(offset, this.lastResumeOffset);
       }
     } catch (error) {
       if (!isAbortError(error)) throw error;
@@ -2166,7 +2175,7 @@ export class AgentRunController {
     for (const [workflowId, offset] of Object.entries(run?.record.offsets ?? {})) {
       this.#workflowResumeOffsets.set(
         workflowId,
-        Math.max(this.#workflowResumeOffsets.get(workflowId) ?? 0, offset)
+        latestResumeOffset(this.#workflowResumeOffsets.get(workflowId) ?? 0, offset)
       );
     }
     if (this.#persistedRun?.runKey === runKey) {
@@ -2290,7 +2299,7 @@ export class AgentRunController {
     this.#catchingUp = false;
     this.#liveFrameSeen = false;
     this.#sinceCatchUpPublish = 0;
-    this.#workflowResumeOffsets = new Map<string, number>();
+    this.#workflowResumeOffsets = new Map<string, ResumeOffset>();
     this.#clientTools.reset();
     this.#heldTarget = null;
     this.viewIndex = 0;
@@ -2327,21 +2336,22 @@ export class AgentRunController {
 
     if (
       "resume_offset" in frame.data &&
-      typeof frame.data.resume_offset === "number"
+      (typeof frame.data.resume_offset === "number" ||
+        typeof frame.data.resume_offset === "string")
     ) {
       const resumeOffsetOwner =
         options.sourceWorkflowId ?? (isRootFrame ? publisherWorkflowId : undefined);
       if (resumeOffsetOwner) {
         this.#workflowResumeOffsets.set(
           resumeOffsetOwner,
-          Math.max(
+          latestResumeOffset(
             this.#workflowResumeOffsets.get(resumeOffsetOwner) ?? 0,
             frame.data.resume_offset
           )
         );
       }
       if (isRootFrame) {
-        this.lastResumeOffset = Math.max(
+        this.lastResumeOffset = latestResumeOffset(
           this.lastResumeOffset,
           frame.data.resume_offset
         );

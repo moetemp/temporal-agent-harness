@@ -400,3 +400,21 @@ agent_kit_pytest_test(
         "@pypi//temporalio",
     ],
 )
+
+agent_kit_pytest_test(
+    name = "test_brook_stream",
+    srcs = ["test_brook_stream.py"],
+    imports = [".."],
+    deps = [
+        ":conftest",
+        "//python/temporal_agent_kit:__init__",
+        "//python/temporal_agent_kit:agent",
+        "//python/temporal_agent_kit:agent_client",
+        "//python/temporal_agent_kit:brook_stream",
+        "//python/temporal_agent_kit:stream_context",
+        "//python/temporal_agent_kit:subagent_activities",
+        "//python/temporal_agent_kit/agent_protocol:__init__",
+        "@pypi//pytest",
+        "@pypi//temporalio",
+    ],
+)

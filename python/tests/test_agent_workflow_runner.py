@@ -886,22 +886,10 @@ def test_a_tool_call_closed_after_eviction_unwinds_quietly():
     call.close()  # closed from this one; raises if the unwind does anything but exit
 
 
-def test_stream_and_approval_policy_default_are_required():
-    """``stream`` and ``approval_policy_default`` are required keyword-only constructor
-    args, so omitting either is a call-site TypeError — no runtime ``build()`` check to
-    forget. The author must make a deliberate safe-by-default approval choice."""
-    stream = MagicMock()
-    stream.topic.return_value = MagicMock()
-    with pytest.raises(TypeError):
-        AgentWorkflowRunner(  # type: ignore[call-arg]  — missing stream
-            AgentConfig(),
-            approval_policy_default=ToolApprovalPolicy.dangerously_skip_all(),
-        )
-    with pytest.raises(TypeError):
-        AgentWorkflowRunner(  # type: ignore[call-arg]  — missing approval_policy_default
-            AgentConfig(),
-            stream=stream,
-        )
+def test_approval_policy_default_is_required():
+    """The author must select an approval policy before the runner starts."""
+    with pytest.raises(TypeError, match="approval_policy_default"):
+        AgentWorkflowRunner(AgentConfig())  # type: ignore[call-arg]
 
 
 def test_approval_policy_resolves_config_over_agent_default(offline_build_policy):

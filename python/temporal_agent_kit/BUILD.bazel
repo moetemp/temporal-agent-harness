@@ -107,6 +107,7 @@ py_library(
     imports = [".."],
     visibility = ["//:__subpackages__"],
     deps = [
+        ":event_stream",
         "//python/temporal_agent_kit/agent_protocol:__init__",
         "//python/temporal_agent_kit/stream_merge:__init__",
         "//python/temporal_agent_kit/stream_merge:cursor",
@@ -136,7 +137,9 @@ py_library(
     imports = [".."],
     visibility = ["//:__subpackages__"],
     deps = [
+        ":event_stream",
         ":steering",
+        ":stream_backend",
         ":stream_context",
         "//python/temporal_agent_kit/agent_protocol:__init__",
         "//python/temporal_agent_kit/state:__init__",
@@ -171,6 +174,7 @@ py_library(
     deps = [
         ":agent_client",
         ":agent_workflow",
+        ":event_stream",
         "//python/temporal_agent_kit/agent_protocol:__init__",
         "@pypi//pydantic",
         "@pypi//temporalio",
@@ -187,5 +191,43 @@ py_library(
         "//python/temporal_agent_kit/agent_protocol:__init__",
         "@pypi//pydantic",
         "@pypi//temporalio",
+    ],
+)
+
+py_library(
+    name = "brook_stream",
+    srcs = ["brook_stream.py"],
+    imports = [".."],
+    visibility = ["//python:__subpackages__"],
+    deps = [
+        ":stream_backend",
+        ":stream_context",
+        "//python/temporal_agent_kit/agent_protocol:__init__",
+        "@pypi//temporalio",
+    ],
+)
+
+py_library(
+    name = "event_stream",
+    srcs = ["event_stream.py"],
+    imports = [".."],
+    visibility = ["//python:__subpackages__"],
+    deps = [
+        ":brook_stream",
+        ":stream_backend",
+        ":stream_context",
+        "//python/temporal_agent_kit/agent_protocol:__init__",
+        "@pypi//temporalio",
+    ],
+)
+
+py_library(
+    name = "stream_backend",
+    srcs = ["stream_backend.py"],
+    imports = [".."],
+    visibility = ["//python:__subpackages__"],
+    deps = [
+        ":stream_context",
+        "//python/temporal_agent_kit/agent_protocol:__init__",
     ],
 )

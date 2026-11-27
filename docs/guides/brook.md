@@ -1,0 +1,69 @@
+# Choose the event backend
+
+Python agents use Brook when `AgentWorkflowRunner` omits `stream`.
+Brook needs a Stream Store configured on the Temporal client.
+
+```python
+self._runner = AgentWorkflowRunner(
+    config,
+    approval_policy_default=ToolApprovalPolicy.allow_inherently_safe(),
+)
+```
+
+To use Workflow Streams, pass `stream=WorkflowStream()` from
+`temporalio.contrib.workflow_streams`. Existing examples that pass this argument
+keep that choice. Workflow Streams needs no separate Store.
+
+Both backends use the same publishing and reader interfaces. Each agent has its own
+stream. Subagents keep the existing dispatch, reply, and merge behavior.
+
+## Configure Brook
+
+This branch needs the experimental [Python Streams SDK](https://github.com/temporalio/sdk-python/pull/2129).
+Redis support comes from [sdk-streams](https://github.com/temporal-community/sdk-streams/pull/8).
+Build and install those packages before selecting Brook.
+
+Use the same Store and data converter in the Worker, Python client, and console server.
+For Redis, configure the Temporal client with the external Store package
+
+```python
+from temporalio.client import Client, StreamConfig
+from temporalio_streams_redis import RedisStreamStore
+
+from temporal_agent_kit.plugin import AgentKitPlugin
+
+stream_config = StreamConfig(
+    stores=[RedisStreamStore("redis://localhost:6379", key_prefix="agent-events")],
+)
+client = await Client.connect(
+    "localhost:7233",
+    stream_config=stream_config,
+    plugins=[AgentKitPlugin()],
+)
+```
+
+Pass that client to the Worker and `AgentClient`. For the console server, pass the
+matching config to `create_agent_kit_app(stream_config=stream_config, ...)`.
+The packaged CLI does not expose Store configuration. Use the app factory for Brook.
+
+To select a specific configured Store, pass `stream=BrookStream(store="store-name")`
+from `temporal_agent_kit.brook_stream`. The default uses the SDK's Store selection.
+The Workflow memo records the resolved location so readers use the same Store.
+`MemoryStreamStore` is useful for tests where the Worker and reader share one process.
+
+## Resume and failures
+
+Treat the offset passed to `on_item` as opaque. Save it and pass it unchanged to
+`AgentClient.attach(from_offset=...)`. Workflow Streams uses integers. Brook uses
+`brook:` strings that encode the Store cursor. Brook reconnects directly at that cursor.
+
+Workflow and Activity writes drain before their completion. Store failures can delay
+message acceptance and agent progress. Failed Activity attempts can leave partial or repeated output.
+An empty Store page is not the end of an active Workflow.
+
+The root resume cursor retains the existing subagent behavior. A reconnect after a
+child's dispatch can omit that child's remaining detail. Attach from `0` to read it again.
+This change does not add attempt replacement or continue-as-new support.
+
+Direct TypeScript readers and Nexus polling still require Workflow Streams.
+The browser console reads Brook through the Python server.

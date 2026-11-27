@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 from types import SimpleNamespace
+
+import pytest
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from temporalio.client import WorkflowExecutionStatus
 
+from temporal_agent_kit.agent_protocol import AgentEvent, ReplyDelta
 from temporal_agent_kit.ui import packaged_ui_dist
 from temporal_agent_kit.web import create_agent_kit_app
 from temporal_agent_kit.web.memory_registry_store import in_memory_registry_store
@@ -135,3 +139,66 @@ class _FakeTemporalClient:
 
     def get_workflow_handle(self, _workflow_id: str) -> _FakeWorkflowHandle:
         return self.handle
+
+
+@pytest.mark.parametrize("cursor, expected", [("42", 42), ("brook:00ff", "brook:00ff")])
+def test_attach_preserves_backend_cursor(monkeypatch, cursor, expected) -> None:
+    offsets = []
+
+    class FakeAgentClient:
+        def __init__(self, **kwargs):
+            pass
+
+        async def attach(self, *, on_item, from_offset):
+            offsets.append(from_offset)
+
+            async def events():
+                event = AgentEvent(
+                    agent_id="root",
+                    turn_id="turn",
+                    turn_number=1,
+                    timestamp=0,
+                    event=ReplyDelta(text="x"),
+                )
+                event._stream_offset = expected if isinstance(expected, str) else expected - 1
+                yield on_item(event, from_offset)
+
+            return events()
+
+    monkeypatch.setattr("temporal_agent_kit.web.app.AgentClient", FakeAgentClient)
+    app = create_agent_kit_app(registry_store=in_memory_registry_store())
+    app.state.temporal = object()
+    client = TestClient(app)
+    response = client.get("/api/attach", params={"session_id": "agent", "from_offset": cursor})
+    assert response.status_code == 200
+    data = json.loads(response.text.split("data: ", 1)[1])
+    assert data["resume_offset"] == expected
+    assert data["event_offset"] == (expected if isinstance(expected, str) else expected - 1)
+    assert offsets == [expected]
+    assert client.get(
+        "/api/attach", params={"session_id": "agent", "from_offset": "brook:0"}
+    ).status_code == 422
+    assert offsets == [expected]
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_app_forwards_stream_configuration(monkeypatch, configured) -> None:
+    options = {}
+    config = object() if configured else None
+
+    async def connect(**kwargs):
+        options.update(kwargs)
+        return object()
+
+    monkeypatch.setattr("temporal_agent_kit.web.app.Client.connect", connect)
+    monkeypatch.setattr(
+        "temporal_agent_kit.web.app.ClientConfig.load_client_connect_config", lambda: {}
+    )
+    app = create_agent_kit_app(
+        registry_store=in_memory_registry_store(), stream_config=config
+    )
+    with TestClient(app):
+        if configured:
+            assert options["stream_config"] is config
+        else:
+            assert "stream_config" not in options

@@ -72,6 +72,13 @@ describe("frameKey", () => {
     );
   });
 
+  it("keeps distinct Brook records with equal text", () => {
+    const first = ev({ event_offset: "brook:ff", resume_offset: "brook:ff" });
+    const second = ev({ event_offset: "brook:01", resume_offset: "brook:01" });
+    assert.notEqual(frameKey(first), frameKey(second));
+    assert.equal(frameKey(first), frameKey({ ...first, data: { ...first.data } }));
+  });
+
   it("does not collide the frames that have no offset to report", () => {
     // Synthesized frames have no offset, so they fall back to the payload hash rather than all keying
     // on -1, which would make one marker per child the most a session could ever show.

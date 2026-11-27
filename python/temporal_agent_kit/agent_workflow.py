@@ -43,12 +43,7 @@ from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 from pydantic_core import PydanticSerializationError, to_jsonable_python
 from temporalio import activity, workflow
 from temporalio.common import VersioningBehavior
-from temporalio.contrib.workflow_streams import (
-    TopicHandle,
-    WorkflowStream,
-    WorkflowStreamClient,
-    WorkflowTopicHandle,
-)
+from temporalio.contrib.workflow_streams import WorkflowStream
 from temporalio.exceptions import ActivityError, ApplicationError
 from temporalio.workflow import ActivityConfig
 
@@ -67,7 +62,6 @@ from temporal_agent_kit.agent_protocol import (
     RUN_SUBAGENT_TURN_ACTIVITY,
     SEND_AGENT_MESSAGE_UPDATE,
     TOOL_APPROVAL_UPDATE,
-    TURN_EVENTS_TOPIC,
     AcceptedFunction,
     AgentClosed,
     AgentConfig,
@@ -123,6 +117,9 @@ from temporal_agent_kit.agent_protocol import (
     AgentMessageReply,
     title_from_message,
 )
+
+from temporal_agent_kit.event_stream import activity_publisher, stream_backend
+from temporal_agent_kit.stream_backend import EventPublisher, StreamBackend
 
 # TurnStreamContext (the activity-side stream-publishing carrier this runner builds + consumes)
 # lives in its own leaf module so the sandbox-safe activity contracts in agent_protocol can embed
@@ -1118,16 +1115,20 @@ def _generated_run(
 
     async def run(self: Any, *args: Any) -> None:
         runner = _runner_of(self)
-        if setup_name is not None:
-            await getattr(self, setup_name)()
         try:
-            await runner.run(self)
-        except asyncio.CancelledError:
+            if setup_name is not None:
+                await runner._stream.flush()
+                await getattr(self, setup_name)()
+            try:
+                await runner.run(self)
+            except asyncio.CancelledError:
+                if teardown_name is not None:
+                    await getattr(self, teardown_name)()
+                raise
             if teardown_name is not None:
                 await getattr(self, teardown_name)()
-            raise
-        if teardown_name is not None:
-            await getattr(self, teardown_name)()
+        finally:
+            await runner._stream.flush()
 
     init_params = [p for p in inspect.signature(cls.__init__).parameters if p != "self"]
     run.__qualname__ = f"{cls.__qualname__}.run"
@@ -1190,7 +1191,7 @@ def defn(
         class MyAgent:
             @agent.init
             def __init__(self, config: AgentConfig) -> None:
-                self._runner = AgentWorkflowRunner(config, stream=WorkflowStream(), ...)
+                self._runner = AgentWorkflowRunner(config, approval_policy_default=policy)
 
             @agent.setup       # optional
             async def setup(self) -> None: ...
@@ -1298,15 +1299,13 @@ class TurnEventPublisher:
 
     Bound to a :class:`TurnStreamContext` at construction so call sites
     don't have to re-thread turn metadata on every publish. Obtain one
-    via :meth:`AgentWorkflowRunner.publisher_from_activity` (an async
-    context manager that owns the underlying
-    :class:`WorkflowStreamClient` lifecycle so deltas batch and drain
-    correctly).
+    via :meth:`AgentWorkflowRunner.publisher_from_activity`, which drains buffered
+    events before the activity returns.
     """
 
     def __init__(
         self,
-        events: TopicHandle[AgentEvent],
+        events: EventPublisher,
         context: TurnStreamContext,
     ) -> None:
         self._events = events
@@ -1474,7 +1473,7 @@ class _SubagentInstance:
     handle: str
     workflow_id: str
     agent_key: str
-    last_consumed_offset: int = 0
+    last_consumed_offset: int | str = 0
     # FIFO gate: tickets handed out in call order; the holder whose ticket == _serving runs.
     _next_ticket: int = 0
     _serving: int = 0
@@ -1954,9 +1953,8 @@ class _WorkflowStatus:
 class AgentWorkflowRunner:
     """Workflow-side agent runtime: discovers ``@agent.accepts`` handlers and dispatches.
 
-    Construct it directly inside ``@agent.init`` with the agent's :class:`AgentConfig`
-    plus the agent's defaults (``stream`` and ``approval_policy_default`` are required); see
-    :meth:`__init__`.
+    Construct it inside ``@agent.init`` with the :class:`AgentConfig` and the agent's
+    default approval policy. The runner uses Brook unless a stream is supplied.
 
     Registers the update, query, and signal handlers the ``AgentClient`` protocol requires;
     routes each inbound ``send_agent_message`` envelope to the handler named by its ``type``
@@ -1969,7 +1967,7 @@ class AgentWorkflowRunner:
         self,
         config: AgentConfig,
         *,
-        stream: WorkflowStream,
+        stream: WorkflowStream | StreamBackend | None = None,
         approval_policy_default: ToolApprovalPolicy,
         auto_approval_criteria_default: AutoApprovalCriteria | None = None,
         auto_mode_evaluator: AutoModeEvaluator | None = None,
@@ -1979,9 +1977,11 @@ class AgentWorkflowRunner:
 
             self._runner = AgentWorkflowRunner(
                 config,
-                stream=WorkflowStream(),
                 approval_policy_default=ToolApprovalPolicy.allow_inherently_safe(),
             )
+
+        Events go to the client's configured Brook Store by default. Pass
+        ``stream=WorkflowStream()`` to publish to a workflow-owned log.
 
         ``config`` is the standardized agent input; the runner resolves each universal
         knob as *the caller's config value if given, else the agent's default*
@@ -2053,13 +2053,8 @@ class AgentWorkflowRunner:
         # generates its own. workflow.uuid4 is deterministic in-workflow (offline unit tests patch
         # it). Distinct from the full workflow_id, which the model/UI never needs to reproduce.
         self._agent_id: str = config.agent_id or workflow.uuid4().hex[:AGENT_ID_LENGTH]
-        # Retain the WorkflowStream itself (not just the topic handle) so the runner can read
-        # the stream's current head offset in-workflow — see ``_handle_send_agent_message``,
-        # which returns it as ``AgentMessageReply.accepted_offset`` for the client stream-merge.
-        self._stream = stream
-        self._events: WorkflowTopicHandle[AgentEvent] = stream.topic(
-            TURN_EVENTS_TOPIC, type=AgentEvent
-        )
+        self._stream = stream_backend(stream)
+        self._events = self._stream.publisher
         _assert_async_auto_mode_evaluator(auto_mode_evaluator)
         _assert_auto_mode_has_an_evaluator(approval_policy, auto_mode_evaluator)
         self._auto_mode_evaluator = auto_mode_evaluator
@@ -2162,9 +2157,8 @@ class AgentWorkflowRunner:
         requires it): it contains no ``await`` that yields, so it completes inside a single
         workflow task. Two invariants ride on that:
 
-          * ``accepted_offset`` is captured before anything for this message is published,
-            guaranteeing ``accepted_offset <= turn_started`` — all the client stream-merge
-            requires, since it discards events up to ``turn_started``.
+          * The admission cursor precedes this turn's first event, so the client can read
+            forward to its ``turn_started``.
           * a join's participant increment cannot race the open turn dropping to zero, so
             one logical turn can never split into two brackets.
 
@@ -2176,9 +2170,7 @@ class AgentWorkflowRunner:
         the ``message_accepted`` event and every later event of its dispatch share one id — and
         the sender gets that id back on the reply without having to read the stream for it.
         """
-        # Read the real log head (``_on_offset``), not a publish counter: activity-published
-        # events enter the same global log via signals and would be missed by a counter.
-        accepted_offset = self._stream._on_offset()
+        accepted_offset = self._stream.accepted_offset()
         handler = self._handlers[message.type]  # validator rejected an unknown type
         message_id = str(workflow.uuid4())
 
@@ -3025,7 +3017,12 @@ class AgentWorkflowRunner:
         ctx = self._status.current_stream_context
         if ctx is None:
             return None
-        return ctx.model_copy(update={"message_id": _CURRENT_MESSAGE_ID.get()})
+        return ctx.model_copy(
+            update={
+                "message_id": _CURRENT_MESSAGE_ID.get(),
+                "brook": self._stream.location,
+            }
+        )
 
     def _handle_close(self) -> None:
         self._close(CloseReason.REQUESTED)
@@ -3071,8 +3068,10 @@ class AgentWorkflowRunner:
         On close, the loop waits for in-flight participants to finish before returning, so a
         joined handler's work is never silently discarded.
         """
+        await self._stream.flush()
         while not self._closed:
             await self._wait_for_work()
+            await self._stream.flush()
             if self._closed:
                 break
             # Joins first: they belong to the turn that is already open, and draining them
@@ -3099,10 +3098,13 @@ class AgentWorkflowRunner:
         # inside its update handler, so the handler-level signal would not see it. The
         # refcount is also the same counter that closes the turn bracket, so "the turn ended"
         # and "it is safe to complete" cannot disagree.
-        await workflow.wait_condition(lambda: not self._status.turn_active)
+        await workflow.wait_condition(
+            lambda: not self._status.turn_active or self._stream.failed
+        )
         reason = self._status.close_reason
         if reason is not None:
             self._pub("", 0, AgentClosed(reason=reason), message_id=None)
+        await self._stream.flush()
 
     async def _wait_for_work(self) -> None:
         """Wait until there is something for the turn loop to do, or the agent closes.
@@ -3113,7 +3115,12 @@ class AgentWorkflowRunner:
         the clock afresh."""
 
         def has_work() -> bool:
-            return self._status.can_open_turn or bool(self._joining) or self._closed
+            return (
+                self._status.can_open_turn
+                or bool(self._joining)
+                or self._closed
+                or self._stream.failed
+            )
 
         if self._close_after_idle is None:
             await workflow.wait_condition(has_work)
@@ -3165,6 +3172,7 @@ class AgentWorkflowRunner:
         turn_id, turn_number = admitted.turn_id, admitted.turn_number
         _CURRENT_MESSAGE_ID.set(admitted.message_id)
         self._pub(turn_id, turn_number, MessageHandlerStart())
+        await self._stream.flush()
         try:
             result = await self._dispatch_turn(agent, admitted, joined=joined)
         except Exception as e:  # noqa: BLE001 — surface ANY failure, keep the agent alive
@@ -3388,6 +3396,7 @@ class AgentWorkflowRunner:
                     type="NoActiveTurn",
                     non_retryable=True,
                 )
+            await self._stream.flush()
             try:
                 result = await workflow.execute_activity(
                     RUN_SUBAGENT_TURN_ACTIVITY,
@@ -3537,23 +3546,16 @@ class AgentWorkflowRunner:
 
         Use from within a ``@activity.defn`` that needs to publish
         turn events (e.g. ``reply_delta`` chunks from a streaming model
-        call) to its parent workflow's :class:`WorkflowStream`.
-
-        Encapsulates the :class:`WorkflowStreamClient` lifecycle (entered
-        for batched flushing, exited so the tail drains before the
-        activity returns) and the topic binding. Activities just call
-        ``publisher.publish(...)``.
+        call) to its parent workflow's stream. Activities call ``publisher.publish(...)``
+        inside the context. Exiting the context flushes the final batch.
 
         Args:
             context: Carrier identifying the workflow + turn to publish
                 against. Built on the workflow side via
                 :attr:`AgentWorkflowRunner.current_stream_context` and
                 forwarded opaquely through activity inputs.
-            batch_interval: Background flush cadence on the underlying
-                stream client — each flush is one Signal, so a longer interval
-                trades UI snappiness for fewer workflow-history events. ``None``
-                takes :data:`DEFAULT_PUBLISH_BATCH_INTERVAL` (50ms), which keeps
-                the UI feel snappy. An SDK integration should pass its own
+            batch_interval: Background flush cadence. Defaults to
+                :data:`DEFAULT_PUBLISH_BATCH_INTERVAL` (50ms). An SDK integration can pass its own
                 configured cadence (e.g. the OpenAI plugin's
                 ``ModelActivityParameters.streaming_batch_interval``).
 
@@ -3561,20 +3563,9 @@ class AgentWorkflowRunner:
             A :class:`TurnEventPublisher` bound to the active workflow
             (resolved from the activity context) and the given turn.
         """
-        client = WorkflowStreamClient.from_within_activity(
-            batch_interval=(
-                DEFAULT_PUBLISH_BATCH_INTERVAL if batch_interval is None else batch_interval
-            ),
-        )
-        # ``from_within_activity`` targets the workflow that SCHEDULED this activity (always the
-        # publishing agent), so events land on the right stream. The agent's SHORT id to stamp them
-        # with is not derivable from ``activity.info()`` (which only knows the workflow_id), so it
-        # rides in on the threaded ``context`` (TurnStreamContext.agent_id).
-        async with client:
-            yield TurnEventPublisher(
-                events=client.topic(TURN_EVENTS_TOPIC, type=AgentEvent),
-                context=context,
-            )
+        interval = DEFAULT_PUBLISH_BATCH_INTERVAL if batch_interval is None else batch_interval
+        async with activity_publisher(context.brook, interval) as events:
+            yield TurnEventPublisher(events, context)
 
     # -- Steering -------------------------------------------------------------
 

@@ -53,7 +53,7 @@ class RunSubagentTurnInput(BaseModel):
         description="The send_agent_message envelope 'payload': the JSON of the target "
         "handler's input model.",
     )
-    from_offset: int = Field(
+    from_offset: int | str = Field(
         default=0,
         description="Where to begin consuming the child's stream — the caller's last-known "
         "offset (the previous turn's returned consumed_offset). A PERFORMANCE HINT ONLY, never "
@@ -94,7 +94,7 @@ class SubagentTurnResult(BaseModel):
     turn_number: int = Field(
         description="The number of the turn the child actually ran."
     )
-    consumed_offset: int = Field(
+    consumed_offset: int | str = Field(
         description="The child stream position just past this turn's turn_end. The caller "
         "stores it and threads it back as the next turn's from_offset, so each turn streams "
         "from where the last one ended (cheap resume, no full-history replay)."

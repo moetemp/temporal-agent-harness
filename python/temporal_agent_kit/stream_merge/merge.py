@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 
 from temporalio.client import Client
 
@@ -19,6 +19,7 @@ from temporal_agent_kit.agent_protocol import (
     SubagentReplyReceived,
     SubagentStreamUnavailable,
 )
+from temporal_agent_kit.event_stream import next_offset
 from temporal_agent_kit.stream_merge.cursor import Cursor
 from temporal_agent_kit.stream_merge.gates import (
     Gates,
@@ -46,15 +47,9 @@ SelectPolicy = Callable[[list[Cursor]], Cursor]
 # (a single turn vs. a full attach) differ only in this and in the select policy + start offset.
 ShouldStop = Callable[[Cursor, AgentEvent], Awaitable[bool]]
 
-# What the merge yields per step: the event plus the **resume offset** — a ROOT-stream resume CURSOR
-# (NOT a per-event coordinate) that a consumer records and hands back to ``attach(from_offset=...)``
-# to resume without re-replaying already-seen root events. It advances past EVERY root event emitted
-# (to ``ev_offset + 1``) and does NOT move on a subagent's own events — so every event within one
-# subagent turn's bracket carries the SAME value: the cursor as of that turn's
-# ``subagent_message_sent`` (the root offset, not the child's own offset). Any root offset is a safe
-# resume point (see ``merge_stream``); it is neither the event's own per-stream offset nor a merged
-# display ordinal (the cross-stream interleaving itself is never a resumable position).
-MergedItem = tuple[AgentEvent, int]
+# A single root cursor keeps the existing resume contract across merged child streams.
+# Resuming after a child's dispatch omits that child's remaining events.
+MergedItem = tuple[AgentEvent, int | str]
 
 
 def select_replay(candidates: list[Cursor]) -> Cursor:
@@ -107,7 +102,7 @@ class _Merge:
         # The ROOT-stream resume cursor handed back to the consumer (see ``MergedItem``). Seeded to
         # the offset the merge started from (resuming there again loses nothing) and advanced past
         # each ROOT event as it is emitted (subagent events leave it unchanged).
-        self._root_resume_offset = 0
+        self._root_resume_offset: int | str = 0
         # PER-CHILD stall deadlines: child_workflow_id -> the event-loop time by which, if that
         # child is STILL the (sole) thing close-gating a buffered parent ``subagent_reply_received``,
         # we presume it unreachable and give up on it. Set when a child first starts blocking and
@@ -121,7 +116,7 @@ class _Merge:
         self,
         workflow_id: str,
         *,
-        from_offset: int,
+        from_offset: int | str,
         is_child: bool,
         skip_until_turn_id: str | None = None,
     ) -> None:
@@ -173,9 +168,9 @@ class _Merge:
         self,
         *,
         root_workflow_id: str,
-        root_from_offset: int,
+        root_from_offset: int | str,
         skip_until_turn_id: str | None,
-    ) -> AsyncIterator[MergedItem]:
+    ) -> AsyncGenerator[MergedItem, None]:
         self._mount(
             root_workflow_id,
             from_offset=root_from_offset,
@@ -189,7 +184,7 @@ class _Merge:
         finally:
             await self._teardown()
 
-    async def _drive(self) -> AsyncIterator[MergedItem]:
+    async def _drive(self) -> AsyncGenerator[MergedItem, None]:
         while True:
             # Drain any synthetic ``subagent_stream_unavailable`` markers queued by a give-up first, so a
             # consumer learns a subagent's detail was dropped right where it happened.
@@ -218,7 +213,7 @@ class _Merge:
                 # a reconnect mid a subagent turn forgoes that subagent's remaining detail (lossless
                 # only at root-event granularity; see ``merge_stream``).
                 if not cur.is_child:
-                    self._root_resume_offset = ev_offset + 1
+                    self._root_resume_offset = next_offset(ev_offset)
                 yield (ev, self._root_resume_offset)
                 action = self._gates.on_emit(
                     is_child=cur.is_child, source_workflow_id=cur.workflow_id, ev=ev
@@ -457,12 +452,12 @@ async def merge_stream(
     *,
     client: Client,
     root_workflow_id: str,
-    root_from_offset: int,
+    root_from_offset: int | str,
     skip_until_turn_id: str | None,
     select: SelectPolicy,
     should_stop: ShouldStop,
     stall_grace_seconds: float = DEFAULT_STALL_GRACE_SECONDS,
-) -> AsyncIterator[MergedItem]:
+) -> AsyncGenerator[MergedItem, None]:
     """Drive one gated k-way merge, yielding ``(event, resume_offset)`` pairs (see :data:`MergedItem`).
 
     Mounts ``root_workflow_id`` at ``root_from_offset``, then interleaves the root with every subagent

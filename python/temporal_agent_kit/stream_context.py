@@ -11,6 +11,11 @@ from __future__ import annotations
 from pydantic import BaseModel, Field
 
 
+class BrookLocation(BaseModel):
+    store: str
+    stream_id: str
+
+
 class TurnStreamContext(BaseModel):
     """The bits an activity needs to publish stream events back to a specific turn.
 
@@ -38,3 +43,4 @@ class TurnStreamContext(BaseModel):
         "derive it from ``activity.info()`` (which only knows the workflow_id), and the agent's id "
         "is no longer its workflow_id but a short, parent-assignable handle."
     )
+    brook: BrookLocation | None = Field(default=None, exclude_if=lambda value: value is None)

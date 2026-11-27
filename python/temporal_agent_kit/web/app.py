@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -83,6 +83,10 @@ from temporal_agent_kit.web.sessions import (
 from temporal_agent_kit.web.task_queue_status import describe_task_queue_workers
 from temporal_agent_kit.web.temporal_ui import temporal_workflows_url
 
+if TYPE_CHECKING:
+    from temporalio.client import StreamConfig
+
+
 class RegisterAgentsRequestBody(BaseModel):
     """Agents to register together: all of them or none."""
 
@@ -144,6 +148,7 @@ def create_agent_kit_app(
     index_file: str = "index.html",
     states_file: str | None = None,
     large_payload_offload: ExternalStorage | None = DEFAULT_PAYLOAD_STORAGE,
+    stream_config: StreamConfig | None = None,
 ) -> FastAPI:
     """Create the reusable harness web API.
 
@@ -162,6 +167,8 @@ def create_agent_kit_app(
             read their payloads. The default is single-host only; build
             :func:`~temporal_agent_kit.utils.large_payload.s3_payload_storage` in your
             own async startup and pass it for a multi-host deploy.
+        stream_config: Must match the agent Workers' Store configuration so the server
+            can read their events.
     """
 
     static_path = Path(static_dir) if static_dir is not None else packaged_ui_dist()
@@ -176,6 +183,7 @@ def create_agent_kit_app(
         # so it simply doesn't apply here.
         app.state.temporal = await Client.connect(
             **connect_config,
+            **({"stream_config": stream_config} if stream_config is not None else {}),
             plugins=[AgentKitPlugin(large_payload_offload=large_payload_offload)],
         )
         app.state.temporal_workflows_url = temporal_workflows_url(
@@ -370,10 +378,17 @@ def create_agent_kit_app(
         return JSONResponse(content=[fn.model_dump(mode="json") for fn in functions])
 
     @app.get("/api/attach")
-    async def attach(session_id: str, from_offset: int = 0) -> StreamingResponse:
+    async def attach(
+        session_id: str,
+        from_offset: str = Query("0", pattern=r"^(?:[0-9]+|brook:(?:[0-9a-f]{2})+)$"),
+    ) -> StreamingResponse:
+        try:
+            offset = int(from_offset) if from_offset.isdecimal() else from_offset
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail="Invalid stream offset") from error
         client = AgentClient(temporal=app.state.temporal, workflow_id=session_id)
         return StreamingResponse(
-            await client.attach(on_item=_yield_item, from_offset=from_offset),
+            await client.attach(on_item=_yield_item, from_offset=offset),
             media_type="text/event-stream",
             headers=_sse_headers(),
         )
@@ -433,7 +448,7 @@ def create_agent_kit_app(
 
     @app.post("/api/chat")
     async def chat(req: ChatRequestBody):
-        def on_item(item: AgentStreamOutput, resume_offset: int) -> bytes:
+        def on_item(item: AgentStreamOutput, resume_offset: int | str) -> bytes:
             match item:
                 case AgentTurnTimeout():
                     return _sse(
@@ -663,14 +678,14 @@ def _update_id(req: ChatRequestBody) -> str | None:
     return f"msg-{req.request_id}" if req.request_id else None
 
 
-def _sse(event: str, data: dict, resume_offset: int | None = None) -> bytes:
+def _sse(event: str, data: dict, resume_offset: int | str | None = None) -> bytes:
     payload = {**data}
     if resume_offset is not None:
         payload["resume_offset"] = resume_offset
     return f"event: {event}\ndata: {json.dumps(payload)}\n\n".encode()
 
 
-def _yield_item(item, resume_offset: int | None = None) -> bytes:
+def _yield_item(item, resume_offset: int | str | None = None) -> bytes:
     if isinstance(item, AgentEvent):
         payload = item.event
         data = {
@@ -684,6 +699,8 @@ def _yield_item(item, resume_offset: int | None = None) -> bytes:
             "message_id": item.message_id,
             "timestamp": item.timestamp,
         }
+        if item._stream_offset is not None:
+            data["event_offset"] = item._stream_offset
         return _sse(payload.type, data, resume_offset)
     return b""
 

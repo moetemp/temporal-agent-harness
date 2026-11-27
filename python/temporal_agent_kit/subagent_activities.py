@@ -37,16 +37,16 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import timedelta
 from typing import Any
 
 from pydantic import BaseModel
 from temporalio import activity
 from temporalio.client import Client, WorkflowUpdateFailedError
-from temporalio.contrib.workflow_streams import WorkflowStreamClient
 from temporalio.exceptions import ApplicationError
 from temporalio.service import RPCError, RPCStatusCode
 
+from temporal_agent_kit.event_stream import EventStreamClient as WorkflowStreamClient
+from temporal_agent_kit.event_stream import next_offset
 from temporal_agent_kit.agent_client import (
     MidTurnRejectedError,
     AgentClient,
@@ -54,7 +54,6 @@ from temporal_agent_kit.agent_client import (
 from temporal_agent_kit.agent_protocol import (
     DEFAULT_SUBAGENT_HEARTBEAT_TIMEOUT,
     RUN_SUBAGENT_TURN_ACTIVITY,
-    TURN_EVENTS_TOPIC,
     AgentEvent,
     AgentEventType,
     RunSubagentTurnInput,
@@ -82,7 +81,7 @@ class _TurnProgress(BaseModel):
     turn_id: str
     turn_number: int
     message_id: str
-    consumed_offset: int
+    consumed_offset: int | str
 
 
 class SubagentActivities:
@@ -202,14 +201,11 @@ class SubagentActivities:
         output: dict[str, Any] = {}
         got_reply = False
         async for item in stream.subscribe(
-            topics=[TURN_EVENTS_TOPIC],
             from_offset=progress.consumed_offset,
-            result_type=AgentEvent,
-            poll_cooldown=timedelta(milliseconds=10),
         ):
             # Advance the resume offset for EVERY item seen (mutated in place so the background
             # heartbeat re-sends the latest), then act only on our turn's events.
-            progress.consumed_offset = item.offset + 1
+            progress.consumed_offset = next_offset(item.offset)
             envelope: AgentEvent = item.data
             if envelope.turn_id != progress.turn_id:
                 continue

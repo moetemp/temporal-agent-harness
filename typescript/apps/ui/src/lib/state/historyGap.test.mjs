@@ -279,6 +279,13 @@ describe("frames outside the root's offset space must not manufacture one", () =
     );
   });
 
+  it("does not infer gaps from opaque Brook offsets", () => {
+    const frames = ["brook:01", "brook:ff"].map((offset) =>
+      frame("reply_delta", offset, { resume_offset: offset, text: "x" })
+    );
+    assert.deepEqual([...findHistoryGaps(frames)], []);
+  });
+
   it("keeps turn-0 frames in the comparison", () => {
     // The trap worth its own case: a frame at `turn: 0` LOOKS like it might sit outside the
     // sequence, and it does not — it shares the root's offset space with everything else.

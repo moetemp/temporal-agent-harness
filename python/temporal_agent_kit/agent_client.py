@@ -15,7 +15,6 @@ from typing import Any, TypeVar
 from pydantic import BaseModel
 
 from temporalio.client import Client, WithStartWorkflowOperation, WorkflowUpdateFailedError
-from temporalio.contrib.workflow_streams import WorkflowStreamClient
 
 from temporalio.common import WorkflowIDConflictPolicy
 
@@ -40,6 +39,7 @@ from temporal_agent_kit.agent_protocol import (
     ToolApprovalResult,
     AgentMessageReply,
 )
+from temporal_agent_kit.event_stream import EventStreamClient, next_offset
 from temporal_agent_kit.stream_merge import (
     DEFAULT_STALL_GRACE_SECONDS,
     merge_stream,
@@ -138,7 +138,7 @@ AgentStreamOutput = AgentEvent | AgentTurnError | AgentTurnTimeout
 # per-stream offset and NOT a merged display ordinal: it advances only on ROOT events, so every event
 # within one subagent turn carries the same value (the cursor as of that turn's dispatch). See
 # ``stream_merge.merge.MergedItem``.
-OnItemCallback = Callable[[AgentStreamOutput, int], T]
+OnItemCallback = Callable[[AgentStreamOutput, int | str], T]
 
 
 # ---------------------------------------------------------------------------
@@ -561,7 +561,7 @@ class AgentClient:
         self,
         *,
         on_item: OnItemCallback[T],
-        from_offset: int = 0,
+        from_offset: int | str = 0,
         subagent_stall_grace_seconds: float = DEFAULT_STALL_GRACE_SECONDS,
     ) -> AsyncIterator[T]:
         """Reattach to a session and stream it as ONE merged logical stream, then tail live.
@@ -607,11 +607,15 @@ class AgentClient:
         the last participant of a turn finishes, so it is a true quiescence signal — which is
         what lets a caller safely disconnect instead of holding the stream open forever.
         """
-        stream = WorkflowStreamClient.create(self._temporal, self._workflow_id)
         status = await self.get_status()
+        stream = await EventStreamClient(self._temporal, self._workflow_id).reader()
+        stream.validate_cursor(from_offset)
         head = await stream.get_offset()
         # Already caught up (no events past from_offset) and the agent is idle — nothing to stream.
-        if head <= from_offset and not status.turn_active and not status.pending_turns:
+        caught_up = head == from_offset or (
+            isinstance(head, int) and isinstance(from_offset, int) and head <= from_offset
+        )
+        if caught_up and not status.turn_active and not status.pending_turns:
             return self._empty()
         return self._merged_attach(
             on_item=on_item,
@@ -629,8 +633,8 @@ class AgentClient:
         self,
         *,
         on_item: OnItemCallback[T],
-        from_offset: int,
-        stop_at_root_offset: int,
+        from_offset: int | str,
+        stop_at_root_offset: int | str,
         stall_grace_seconds: float,
     ) -> AsyncIterator[T]:
         """Phase 2 of :meth:`attach`: drive the merge from ``from_offset`` to the next idle point.
@@ -641,11 +645,17 @@ class AgentClient:
         unmounted-stuck give-up), while subagents dispatched at/after it merge normally."""
         root_id = self._workflow_id
         highest_completed_turn = 0
+        reached_head = from_offset == stop_at_root_offset or stop_at_root_offset == 0
 
         async def should_stop(cursor: Cursor, ev: AgentEvent) -> bool:
-            nonlocal highest_completed_turn
+            nonlocal highest_completed_turn, reached_head
             if cursor.is_child:
                 return False
+            position = next_offset(cursor.head_offset)
+            if isinstance(position, int) and isinstance(stop_at_root_offset, int):
+                reached_head = position >= stop_at_root_offset
+            elif position == stop_at_root_offset:
+                reached_head = True
             # Every terminal is a turn_end now: a turn is the interval the agent is
             # non-idle, so there is no out-of-band action that completes without one.
             #
@@ -668,7 +678,7 @@ class AgentClient:
             if ev.event.type != AgentEventType.TURN_END and not registration_snapshot:
                 return False
             highest_completed_turn = max(highest_completed_turn, ev.turn_number)
-            if cursor.head_offset + 1 < stop_at_root_offset:
+            if not reached_head:
                 return False
             try:
                 status = await self.get_status()

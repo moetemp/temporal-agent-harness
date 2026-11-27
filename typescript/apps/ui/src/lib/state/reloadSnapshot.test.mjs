@@ -87,9 +87,13 @@ describe("the reload snapshot", () => {
 
   /* The lists are requests of their own. A reload that waited on them before restoring the run
      or opening its stream showed only the painted chat, "Connecting", while they hung. */
-  it("restores the run and resumes its stream while the Session Manager's lists hang", async () => {
-    const stored = session("wf-reloaded", { created_at: 7 });
-    const frames = [1, 2, 3].map((offset) => ({
+  it.each([
+    ["Workflow Streams", [1, 2, 3]],
+    ["Brook", ["brook:ff", "brook:02", "brook:01"]]
+  ])("restores %s cursors while the session lists hang", async (backend, offsets) => {
+    const workflowId = `wf-reloaded-${backend}`;
+    const stored = session(workflowId, { created_at: 7 });
+    const frames = offsets.map((offset, index) => ({
       event: "reply_delta",
       data: {
         type: "reply_delta",
@@ -97,24 +101,24 @@ describe("the reload snapshot", () => {
         turn_id: "t1",
         turn_number: 1,
         message_id: "m1",
-        timestamp: offset,
+        timestamp: index,
         resume_offset: offset,
-        event_offset: offset - 1,
-        delta: `#${offset} `,
+        event_offset: typeof offset === "number" ? offset - 1 : offset,
+        delta: `#${index} `,
         replay: false
       }
     }));
     const record = {
       runKey: runKeyOf(stored),
       workflowId: stored.workflow_id,
-      lastResumeOffset: 3,
+      lastResumeOffset: offsets.at(-1),
       offsets: {},
       count: 3,
       lastAccess: Date.now()
     };
     await appendRunFrames(record, 0, frames);
-    await writeView({ ...view("wf-reloaded"), runKey: runKeyOf(stored), session: stored, total: 3 });
-    window.location.search = "?s=wf-reloaded";
+    await writeView({ ...view(workflowId), runKey: runKeyOf(stored), session: stored, total: 3 });
+    window.location.search = `?s=${encodeURIComponent(workflowId)}`;
 
     const attachedFrom = [];
     const hang = () => new Promise(() => {});
@@ -139,7 +143,8 @@ describe("the reload snapshot", () => {
 
     await waitFor("the stored frames", () => controller.frames.length === 3);
     await waitFor("the stream", () => attachedFrom.length === 1);
-    assert.equal(attachedFrom[0], 3, "the stream resumes past what was restored");
+    assert.equal(attachedFrom[0], offsets.at(-1));
+    assert.equal(controller.lastResumeOffset, offsets.at(-1));
     await waitFor("the stream to go idle", () => !controller.connecting);
     assert.equal(controller.connectingSince, null);
   });
