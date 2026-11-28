@@ -82,13 +82,13 @@ class CheckpointStore(MemoryStreamStore):
         return result
 
     async def read_records(self, request):
-        checkpoint = request.from_offset
+        checkpoint = request.after_offset
         record = self.preceding_record.get((request.stream_id, checkpoint))
         if record is None:
             return await super().read_records(request)
         resumed = ReadRecordsRequest()
         resumed.CopyFrom(request)
-        resumed.from_offset = record
+        resumed.after_offset = record
         result = await super().read_records(resumed)
         if not result.records:
             result.last_offset = checkpoint
@@ -165,7 +165,7 @@ async def test_closed_reader_drains_checkpoints_after_run_id_reuse():
     ])
     reader = await EventStreamClient(client, "agent").reader()
     assert [item.offset async for item in reader.subscribe()] == ["brook:62"]
-    assert [call.kwargs["from_offset"] for call in stream.read_page.await_args_list] == [
+    assert [call.kwargs["after_offset"] for call in stream.read_page.await_args_list] == [
         None, b"a", b"c", b"d"
     ]
     current.describe.assert_awaited_once()
@@ -262,7 +262,7 @@ async def test_publishers_preserve_event_order_and_resume():
                     cursor = record.offset
                     if record.body.event.type == AgentEventType.REPLY_DELTA:
                         break
-                async for record in stream.read(from_offset=cursor, wait=timedelta(seconds=1)):
+                async for record in stream.read(after_offset=cursor, wait=timedelta(seconds=1)):
                     events.append(record.body)
                     if record.body.event.type == AgentEventType.TURN_END:
                         break

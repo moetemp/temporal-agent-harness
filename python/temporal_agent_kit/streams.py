@@ -218,7 +218,7 @@ class BrookReader:
             return False
         # A described head can be a checkpoint after the last Record.
         while True:
-            page = await self._stream.read_page(from_offset=offset, max_records=1)
+            page = await self._stream.read_page(after_offset=offset, max_records=1)
             if page.records:
                 return limit is None or page.records[0].offset > limit
             next_offset = page.last_offset
@@ -234,7 +234,7 @@ class BrookReader:
         while True:
             try:
                 page = await self._stream.read_page(
-                    from_offset=offset, wait=None if closed else timedelta(seconds=1)
+                    after_offset=offset, wait=None if closed else timedelta(seconds=1)
                 )
                 if not page.records:
                     if closed and (not page.last_offset or page.last_offset == offset):

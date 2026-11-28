@@ -59,7 +59,8 @@ The Workflow memo records the resolved location so readers use the same Store.
 
 Treat the offset passed to `on_item` as opaque. Save it and pass it unchanged to
 `AgentClient.attach(from_offset=...)`. Workflow Streams uses integers. Streams uses
-opaque strings that encode the Store cursor. Streams reconnects directly at that cursor.
+opaque strings that encode the Store cursor. Streams resumes after that cursor.
+The SDK call uses `after_offset`. Workflow Streams keeps its inclusive `from_offset` API.
 
 Workflow and Activity writes drain before their completion. Store failures can delay
 message acceptance and agent progress. Failed Activity attempts can leave partial or
