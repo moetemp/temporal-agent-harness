@@ -15,7 +15,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from temporalio.contrib.workflow_streams import WorkflowStreamItem
@@ -279,7 +279,7 @@ async def _run_merge(
         drip_workflows=drip_workflows,
     )
     out: list[AgentEvent] = []
-    with patch.object(cursor_mod, "WorkflowStreamClient", fake):
+    with patch.object(cursor_mod, "EventStreamClient", fake):
         async for ev, resume_offset in merge_stream(
             client=None,
             root_workflow_id=root,
@@ -1056,7 +1056,7 @@ async def test_closing_send_message_stream_early_closes_the_merge():
         message_id="m1",
         disposition=MessageDisposition.OPENED,
     )
-    with patch.object(cursor_mod, "WorkflowStreamClient", fake):
+    with patch.object(cursor_mod, "EventStreamClient", fake):
         stream = client._merged_turn(
             reply, on_item=lambda item, _offset: item, timeout=None, stall_grace_seconds=5.0
         )
@@ -1068,15 +1068,15 @@ async def test_closing_attach_stream_early_closes_the_merge():
     closes: list[str] = []
     fake = _FakeStreams(_live_root_turn(), closes=closes, live_tail_workflows={"P"})
     client = AgentClient(None, "P")  # type: ignore[arg-type]
-    with patch.object(cursor_mod, "WorkflowStreamClient", fake):
-        stream = client._merged_attach(
-            on_item=lambda item, _offset: item,
-            from_offset=0,
-            stop_at_root_offset=2,
-            stall_grace_seconds=5.0,
-        )
+    reader = Mock(get_offset=AsyncMock(return_value=2), subscribe=fake.create(None, "P").subscribe)
+    with (
+        patch.object(client, "get_status", return_value=Mock(turn_active=True)),
+        patch.object(cursor_mod.EventStreamClient, "reader", side_effect=[reader]) as discover,
+    ):
+        stream = await client.attach(on_item=lambda item, _offset: item)
         await _first_then_close(stream)
-        assert closes == ["P"]
+    discover.assert_awaited_once()
+    assert closes == ["P"]
 
 
 async def test_send_message_timeout_closes_the_merge_and_yields_the_timeout():
@@ -1089,7 +1089,7 @@ async def test_send_message_timeout_closes_the_merge_and_yields_the_timeout():
         message_id="m1",
         disposition=MessageDisposition.OPENED,
     )
-    with patch.object(cursor_mod, "WorkflowStreamClient", fake):
+    with patch.object(cursor_mod, "EventStreamClient", fake):
         items = [
             item
             async for item in client._merged_turn(

@@ -13,8 +13,8 @@ from collections.abc import AsyncIterator
 from temporalio.client import Client
 
 from temporal_agent_kit.agent_protocol import AgentEvent, AgentEventType
-from temporal_agent_kit.event_stream import EventStreamClient as WorkflowStreamClient
-from temporal_agent_kit.stream_backend import StreamItem, StreamReadError
+from temporal_agent_kit.event_stream import EventStreamClient
+from temporal_agent_kit.stream_backend import StreamItem, StreamReader, StreamReadError
 
 _log = logging.getLogger(__name__)
 
@@ -75,11 +75,11 @@ class Cursor:
         mount_index: int,
         from_offset: int | str,
         skip_until_turn_id: str | None = None,
+        reader: StreamReader | None = None,
     ) -> "Cursor":
         """Open a subscription to ``workflow_id`` from ``from_offset`` and wrap it as a cursor."""
-        events = WorkflowStreamClient.create(client, workflow_id).subscribe(
-            from_offset=from_offset,
-        )
+        source = reader if reader is not None else EventStreamClient.create(client, workflow_id)
+        events = source.subscribe(from_offset=from_offset)
         return cls(
             workflow_id=workflow_id,
             is_child=is_child,
@@ -97,11 +97,9 @@ class Cursor:
         so on an idle agent this simply awaits the next event; it raises ``StopAsyncIteration``
         only when the workflow has terminated, which sets :attr:`exhausted`.
 
-        Any OTHER error (notably the per-workflow concurrent-in-flight-update cap, raised as an
-        ``RPCError`` when too many cursors poll one workflow at once, or a poll against an
-        already-completed child) is captured on :attr:`error` and marks the cursor exhausted rather
-        than propagating — so the engine can drop this cursor and keep coalescing the rest. A
-        ``CancelledError`` (teardown) is re-raised untouched.
+        Root ``StreamReadError`` failures propagate so callers can retry the subscription.
+        Other errors mark the cursor exhausted so one failed child doesn't stop the merge.
+        Cancellation propagates to stop pending reads during teardown.
         """
         try:
             while True:

@@ -89,7 +89,7 @@ describe("the reload snapshot", () => {
      or opening its stream showed only the painted chat, "Connecting", while they hung. */
   it.each([
     ["Workflow Streams", [1, 2, 3]],
-    ["Brook", ["brook:ff", "brook:02", "brook:01"]]
+    ["Streams", ["brook:ff", "brook:02", "brook:01"]]
   ])("restores %s cursors while the session lists hang", async (backend, offsets) => {
     const workflowId = `wf-reloaded-${backend}`;
     const stored = session(workflowId, { created_at: 7 });

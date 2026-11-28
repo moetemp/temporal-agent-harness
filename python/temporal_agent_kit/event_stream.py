@@ -70,7 +70,7 @@ def next_offset(offset: int | str) -> int | str:
     return offset + 1 if isinstance(offset, int) else offset
 
 
-async def brook_location(client: Client, workflow_id: str) -> BrookLocation | None:
+async def brook_location(client: Client, workflow_id: str) -> tuple[BrookLocation, str] | None:
     handle = client.get_workflow_handle(workflow_id)
     while True:
         description = await handle.describe()
@@ -78,7 +78,7 @@ async def brook_location(client: Client, workflow_id: str) -> BrookLocation | No
         if value is None:
             return None
         if value != "opening":
-            return BrookLocation.model_validate(value)
+            return BrookLocation.model_validate(value), description.run_id
         if description.status != WorkflowExecutionStatus.RUNNING:
             raise RuntimeError(
                 f"Workflow {workflow_id} ended while opening its event stream"
@@ -92,6 +92,11 @@ class _WorkflowStreamsReader:
 
     async def get_offset(self) -> int:
         return await self._stream.get_offset()
+
+    async def is_caught_up(self, cursor: int | str, head: int | str) -> bool:
+        self.validate_cursor(cursor)
+        assert isinstance(cursor, int) and isinstance(head, int)
+        return cursor >= head
 
     def validate_cursor(self, cursor: int | str) -> None:
         if not isinstance(cursor, int):
@@ -122,12 +127,13 @@ class EventStreamClient:
         return cls(client, workflow_id)
 
     async def reader(self) -> StreamReader:
-        location = await brook_location(self.client, self.workflow_id)
-        if location is None:
+        resolved = await brook_location(self.client, self.workflow_id)
+        if resolved is None:
             return _WorkflowStreamsReader(self.client, self.workflow_id)
         from temporal_agent_kit.streams import BrookReader
 
-        return BrookReader(self.client, self.workflow_id, location)
+        location, run_id = resolved
+        return BrookReader(self.client, self.workflow_id, run_id, location)
 
     async def get_offset(self) -> int | str:
         return await (await self.reader()).get_offset()

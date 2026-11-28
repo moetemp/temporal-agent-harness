@@ -5,6 +5,8 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing
 from datetime import timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 from temporalio import workflow
 
@@ -13,6 +15,7 @@ with workflow.unsafe.imports_passed_through():
     import temporalio.client
 
     from temporalio import activity
+    from temporalio.client import WorkflowExecutionStatus
     from temporalio.contrib.pydantic import pydantic_data_converter
     from temporalio.testing import WorkflowEnvironment
     from temporalio.worker import Replayer, Worker
@@ -22,7 +25,11 @@ with workflow.unsafe.imports_passed_through():
         not _HAS_STREAMS, reason="Requires Temporal SDK support for Streams"
     )
     if _HAS_STREAMS:
-        from temporalio.api.streamservice.v1 import AppendRecordsRequest, AppendRecordsResponse
+        from temporalio.api.streamservice.v1 import (
+            AppendRecordsRequest,
+            AppendRecordsResponse,
+            ReadRecordsRequest,
+        )
         from temporalio.client import StreamConfig
         from temporalio.nexus.system.stream_service import StreamRef
         from temporalio.testing import MemoryStreamStore
@@ -43,8 +50,9 @@ with workflow.unsafe.imports_passed_through():
         TextReply,
         ToolApprovalPolicy,
     )
-    from temporal_agent_kit.streams import BROOK_STREAM_MEMO
-    from temporal_agent_kit.stream_context import TurnStreamContext
+    from temporal_agent_kit.event_stream import EventStreamClient
+    from temporal_agent_kit.streams import BROOK_STREAM_MEMO, Streams, _Writer
+    from temporal_agent_kit.stream_context import BrookLocation, TurnStreamContext
     from temporal_agent_kit.subagent_activities import SubagentActivities
 
 
@@ -56,6 +64,120 @@ class SlowWorkflowStore(MemoryStreamStore):
         if request.producer.HasField("workflow"):
             await asyncio.sleep(0.05)
         return await super().append_records(request, request_id=request_id)
+
+
+class CheckpointStore(MemoryStreamStore):
+    """The head can be a Store entry immediately after the newest Record."""
+
+    def __init__(self):
+        super().__init__()
+        self.preceding_record = {}
+
+    async def describe_stream(self, request):
+        result = await super().describe_stream(request)
+        if result.last_offset:
+            record = result.last_offset
+            result.last_offset = record + b"\0"
+            self.preceding_record[request.stream_id, result.last_offset] = record
+        return result
+
+    async def read_records(self, request):
+        checkpoint = request.from_offset
+        record = self.preceding_record.get((request.stream_id, checkpoint))
+        if record is None:
+            return await super().read_records(request)
+        resumed = ReadRecordsRequest()
+        resumed.CopyFrom(request)
+        resumed.from_offset = record
+        result = await super().read_records(resumed)
+        if not result.records:
+            result.last_offset = checkpoint
+        return result
+
+
+@pytest.mark.parametrize("blocked", ["open", "append"])
+async def test_cancelled_flush_preserves_pending_write(monkeypatch, blocked):
+    started, release = asyncio.Event(), asyncio.Event()
+    stored = []
+
+    async def wait_at(step):
+        if step == blocked:
+            started.set()
+            await release.wait()
+
+    async def append(*events):
+        await wait_at("append")
+        stored.extend(events)
+        return SimpleNamespace(last_offset=b"a")
+
+    async def open_stream(self, store):
+        await wait_at("open")
+        self.location = BrookLocation(store="memory", stream_id="events")
+        return SimpleNamespace(append=append)
+
+    monkeypatch.setattr(Streams, "_open", open_stream)
+    monkeypatch.setattr(workflow, "upsert_memo", lambda memo: None)
+    monkeypatch.setattr(workflow, "patched", lambda patch_id: True)
+    backend = Streams()
+    event = Mock(spec=AgentEvent)
+    backend.publisher.publish(event)
+    waiter = asyncio.create_task(backend.flush())
+    await started.wait()
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    assert not backend.failed
+    release.set()
+    await backend.flush()
+    assert stored == [event]
+
+
+async def test_cancelled_write_sets_failed():
+    writer = _Writer(AsyncMock(side_effect=asyncio.CancelledError()))
+    writer.publish(Mock(spec=AgentEvent))
+    with pytest.raises(asyncio.CancelledError):
+        await writer.flush()
+    assert writer.failed
+
+
+async def test_closed_reader_drains_checkpoints_after_run_id_reuse():
+    selected = SimpleNamespace(
+        run_id="original",
+        memo_value=AsyncMock(return_value={"stream_id": "events", "store": "memory"}),
+    )
+    current = SimpleNamespace(describe=AsyncMock(side_effect=[
+        selected, SimpleNamespace(status=WorkflowExecutionStatus.RUNNING)
+    ]))
+    original = SimpleNamespace(
+        describe=AsyncMock(return_value=SimpleNamespace(status=WorkflowExecutionStatus.COMPLETED))
+    )
+    client = Mock()
+    client.get_workflow_handle.side_effect = (
+        lambda workflow_id, *, run_id=None: original if run_id == "original" else current
+    )
+    record = SimpleNamespace(offset=b"b", body=Mock(spec=AgentEvent))
+    stream = client.get_stream.return_value
+    stream.read_page = AsyncMock(side_effect=[
+        SimpleNamespace(records=[], last_offset=b"a"),
+        SimpleNamespace(records=[record], last_offset=b"c"),
+        SimpleNamespace(records=[], last_offset=b"d"),
+        SimpleNamespace(records=[], last_offset=b"d"),
+    ])
+    reader = await EventStreamClient(client, "agent").reader()
+    assert [item.offset async for item in reader.subscribe()] == ["brook:62"]
+    assert [call.kwargs["from_offset"] for call in stream.read_page.await_args_list] == [
+        None, b"a", b"c", b"d"
+    ]
+    current.describe.assert_awaited_once()
+    original.describe.assert_awaited_once()
+
+    stream.read_page.side_effect = [
+        SimpleNamespace(records=[], last_offset=b"c"),
+        SimpleNamespace(records=[], last_offset=b"d"),
+    ]
+    assert await reader.is_caught_up("brook:62", "brook:64")
+    stream.read_page.side_effect = [SimpleNamespace(records=[record], last_offset=b"c")]
+    assert not await reader.is_caught_up("brook:61", "brook:64")
 
 
 @activity.defn
@@ -183,7 +305,7 @@ async def test_publishers_preserve_event_order_and_resume():
 
 @pytest.mark.parametrize("msg_type", ["echo", "delegate"])
 async def test_client_reads_root_and_child_events(msg_type):
-    config = StreamConfig(stores=[MemoryStreamStore()])
+    config = StreamConfig(stores=[CheckpointStore()])
     async with await WorkflowEnvironment.start_local(
         data_converter=pydantic_data_converter, stream_config=config
     ) as env:

@@ -19,9 +19,13 @@ stream. Subagents keep the existing dispatch, reply, and merge behavior.
 
 ## Configure Streams
 
-This branch needs the experimental [Python Streams SDK](https://github.com/temporalio/sdk-python/pull/2129).
-Redis support comes from [sdk-streams](https://github.com/temporal-community/sdk-streams/pull/8).
-Build and install those packages before selecting Streams.
+Streams needs the experimental
+[Python Streams SDK](https://github.com/temporalio/sdk-python/pull/2129).
+Redis support comes from [sdk-streams](https://github.com/temporal-community/sdk-streams/pull/8)
+and requires Redis 7.0 or later. Build and install both packages in your application environment.
+
+Repository checks use Bazel's pinned SDK. Installing packages in a local Python environment
+won't change that dependency. Native Streams tests skip when the pinned SDK lacks Streams.
 
 Use the same Store and data converter in the Worker, Python client, and console server.
 For Redis, configure the Temporal client with the external Store package
@@ -58,8 +62,11 @@ Treat the offset passed to `on_item` as opaque. Save it and pass it unchanged to
 opaque strings that encode the Store cursor. Streams reconnects directly at that cursor.
 
 Workflow and Activity writes drain before their completion. Store failures can delay
-message acceptance and agent progress. Failed Activity attempts can leave partial or repeated output.
-An empty Store page is not the end of an active Workflow.
+message acceptance and agent progress. Failed Activity attempts can leave partial or
+repeated output. An empty Store page is not the end of an active Workflow.
+
+Store retention limits how long readers can resume. Keep Records for the required resume
+period. Workflow History cannot restore expired event bodies.
 
 The root resume cursor retains the existing subagent behavior. A reconnect after a
 child's dispatch can omit that child's remaining detail. Attach from `0` to read it again.

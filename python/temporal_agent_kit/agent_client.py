@@ -40,6 +40,7 @@ from temporal_agent_kit.agent_protocol import (
     AgentMessageReply,
 )
 from temporal_agent_kit.event_stream import EventStreamClient, next_offset
+from temporal_agent_kit.stream_backend import StreamReader
 from temporal_agent_kit.stream_merge import (
     DEFAULT_STALL_GRACE_SECONDS,
     merge_stream,
@@ -566,7 +567,8 @@ class AgentClient:
     ) -> AsyncIterator[T]:
         """Reattach to a session and stream it as ONE merged logical stream, then tail live.
 
-        ``from_offset`` controls where the merge starts (and ANY offset is valid — see below):
+        Use zero or a previously returned resume cursor for ``from_offset``.
+        Pass opaque cursors unchanged.
 
         * **0 (default)** — full replay from the beginning, for a blank-slate consumer (a freshly
           loaded tab) that has no prior state. Replays past events deterministically (mount-order
@@ -612,14 +614,16 @@ class AgentClient:
         stream.validate_cursor(from_offset)
         head = await stream.get_offset()
         # Already caught up (no events past from_offset) and the agent is idle — nothing to stream.
-        caught_up = head == from_offset or (
-            isinstance(head, int) and isinstance(from_offset, int) and head <= from_offset
-        )
-        if caught_up and not status.turn_active and not status.pending_turns:
+        if (
+            not status.turn_active
+            and not status.pending_turns
+            and await stream.is_caught_up(from_offset, head)
+        ):
             return self._empty()
         return self._merged_attach(
             on_item=on_item,
             from_offset=from_offset,
+            reader=stream,
             stop_at_root_offset=head,
             stall_grace_seconds=subagent_stall_grace_seconds,
         )
@@ -634,6 +638,7 @@ class AgentClient:
         *,
         on_item: OnItemCallback[T],
         from_offset: int | str,
+        reader: StreamReader,
         stop_at_root_offset: int | str,
         stall_grace_seconds: float,
     ) -> AsyncIterator[T]:
@@ -645,17 +650,11 @@ class AgentClient:
         unmounted-stuck give-up), while subagents dispatched at/after it merge normally."""
         root_id = self._workflow_id
         highest_completed_turn = 0
-        reached_head = from_offset == stop_at_root_offset or stop_at_root_offset == 0
 
         async def should_stop(cursor: Cursor, ev: AgentEvent) -> bool:
-            nonlocal highest_completed_turn, reached_head
+            nonlocal highest_completed_turn
             if cursor.is_child:
                 return False
-            position = next_offset(cursor.head_offset)
-            if isinstance(position, int) and isinstance(stop_at_root_offset, int):
-                reached_head = position >= stop_at_root_offset
-            elif position == stop_at_root_offset:
-                reached_head = True
             # Every terminal is a turn_end now: a turn is the interval the agent is
             # non-idle, so there is no out-of-band action that completes without one.
             #
@@ -678,7 +677,7 @@ class AgentClient:
             if ev.event.type != AgentEventType.TURN_END and not registration_snapshot:
                 return False
             highest_completed_turn = max(highest_completed_turn, ev.turn_number)
-            if not reached_head:
+            if not await reader.is_caught_up(next_offset(cursor.head_offset), stop_at_root_offset):
                 return False
             try:
                 status = await self.get_status()
@@ -694,6 +693,7 @@ class AgentClient:
             client=self._temporal,
             root_workflow_id=root_id,
             root_from_offset=from_offset,
+            root_reader=reader,
             skip_until_turn_id=None,
             select=select_replay,
             should_stop=should_stop,

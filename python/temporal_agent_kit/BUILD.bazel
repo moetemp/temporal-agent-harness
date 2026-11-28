@@ -108,6 +108,7 @@ py_library(
     visibility = ["//:__subpackages__"],
     deps = [
         ":event_stream",
+        ":stream_backend",
         "//python/temporal_agent_kit/agent_protocol:__init__",
         "//python/temporal_agent_kit/stream_merge:__init__",
         "//python/temporal_agent_kit/stream_merge:cursor",

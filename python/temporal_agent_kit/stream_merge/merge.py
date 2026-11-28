@@ -20,6 +20,7 @@ from temporal_agent_kit.agent_protocol import (
     SubagentStreamUnavailable,
 )
 from temporal_agent_kit.event_stream import next_offset
+from temporal_agent_kit.stream_backend import StreamReader
 from temporal_agent_kit.stream_merge.cursor import Cursor
 from temporal_agent_kit.stream_merge.gates import (
     Gates,
@@ -119,6 +120,7 @@ class _Merge:
         from_offset: int | str,
         is_child: bool,
         skip_until_turn_id: str | None = None,
+        reader: StreamReader | None = None,
     ) -> None:
         """Mount a stream as a new cursor (idempotent — a re-used child is mounted once).
 
@@ -146,6 +148,7 @@ class _Merge:
             mount_index=self._mount_seq,
             from_offset=from_offset,
             skip_until_turn_id=skip_until_turn_id,
+            reader=reader,
         )
         self._mount_seq += 1
 
@@ -170,12 +173,14 @@ class _Merge:
         root_workflow_id: str,
         root_from_offset: int | str,
         skip_until_turn_id: str | None,
+        root_reader: StreamReader | None,
     ) -> AsyncGenerator[MergedItem, None]:
         self._mount(
             root_workflow_id,
             from_offset=root_from_offset,
             is_child=False,
             skip_until_turn_id=skip_until_turn_id,
+            reader=root_reader,
         )
         try:
             async with contextlib.aclosing(self._drive()) as items:
@@ -457,6 +462,7 @@ async def merge_stream(
     select: SelectPolicy,
     should_stop: ShouldStop,
     stall_grace_seconds: float = DEFAULT_STALL_GRACE_SECONDS,
+    root_reader: StreamReader | None = None,
 ) -> AsyncGenerator[MergedItem, None]:
     """Drive one gated k-way merge, yielding ``(event, resume_offset)`` pairs (see :data:`MergedItem`).
 
@@ -489,6 +495,7 @@ async def merge_stream(
             root_workflow_id=root_workflow_id,
             root_from_offset=root_from_offset,
             skip_until_turn_id=skip_until_turn_id,
+            root_reader=root_reader,
         )
     ) as items:
         async for item in items:

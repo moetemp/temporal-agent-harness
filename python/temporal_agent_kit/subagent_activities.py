@@ -45,7 +45,7 @@ from temporalio.client import Client, WorkflowUpdateFailedError
 from temporalio.exceptions import ApplicationError
 from temporalio.service import RPCError, RPCStatusCode
 
-from temporal_agent_kit.event_stream import EventStreamClient as WorkflowStreamClient
+from temporal_agent_kit.event_stream import EventStreamClient
 from temporal_agent_kit.event_stream import next_offset
 from temporal_agent_kit.agent_client import (
     MidTurnRejectedError,
@@ -197,7 +197,7 @@ class SubagentActivities:
         subagent streams into one logical view is a separate CLIENT-side concern (``stream_merge``);
         an activity that gated on a grandchild's ``turn_end`` (a turn it never mounts) would wedge.
         """
-        stream = WorkflowStreamClient.create(self._client, req.child_workflow_id)
+        stream = EventStreamClient.create(self._client, req.child_workflow_id)
         output: dict[str, Any] = {}
         got_reply = False
         async for item in stream.subscribe(

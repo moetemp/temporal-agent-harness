@@ -425,7 +425,7 @@ def _consume(items: list[_FakeItem], monkeypatch):
     activities = SubagentActivities(client=None)  # the stream client is patched out
     monkeypatch.setattr(
         subagent_activities,
-        "WorkflowStreamClient",
+        "EventStreamClient",
         SimpleNamespace(create=lambda _client, _wf: _FakeStream(items)),
     )
     req = RunSubagentTurnInput(

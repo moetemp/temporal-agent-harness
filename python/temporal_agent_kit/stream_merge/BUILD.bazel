@@ -41,6 +41,7 @@ py_library(
         ":cursor",
         ":gates",
         "//python/temporal_agent_kit:event_stream",
+        "//python/temporal_agent_kit:stream_backend",
         "//python/temporal_agent_kit/agent_protocol:__init__",
         "@pypi//temporalio",
     ],

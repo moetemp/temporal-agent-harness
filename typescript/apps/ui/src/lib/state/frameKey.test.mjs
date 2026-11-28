@@ -72,7 +72,7 @@ describe("frameKey", () => {
     );
   });
 
-  it("keeps distinct Brook records with equal text", () => {
+  it("keeps distinct Streams records with equal text", () => {
     const first = ev({ event_offset: "brook:ff", resume_offset: "brook:ff" });
     const second = ev({ event_offset: "brook:01", resume_offset: "brook:01" });
     assert.notEqual(frameKey(first), frameKey(second));
