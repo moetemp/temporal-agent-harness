@@ -15,12 +15,12 @@ from temporalio.exceptions import ApplicationError
 
 from temporal_agent_kit.agent_protocol import AgentEvent
 from temporal_agent_kit.stream_backend import (
-    BROOK_STREAM_MEMO,
+    STREAM_MEMO,
     EventPublisher,
     StreamBackend,
     StreamReadError,
 )
-from temporal_agent_kit.stream_context import BrookLocation
+from temporal_agent_kit.stream_context import StreamLocation
 
 
 class _Appended(Protocol):
@@ -94,13 +94,13 @@ class Streams(StreamBackend):
     """Per-agent streams preserve the existing parent and child merge rules."""
 
     def __init__(self, *, store: str | None = None) -> None:
-        self.location: BrookLocation | None = None
+        self.location: StreamLocation | None = None
         self._announced = False
         self._accepted_offset: int | str = 0
         # Shielding adds a scheduling turn, so replay keeps the recorded wait behavior.
         self._shield = workflow.patched("agent-kit-shield-stream-writes")
         self._writer = _Writer(self._append, shield=self._shield)
-        workflow.upsert_memo({BROOK_STREAM_MEMO: "opening"})
+        workflow.upsert_memo({STREAM_MEMO: "opening"})
         self._opening = asyncio.create_task(self._open(store))
 
     async def _open(self, store: str | None) -> _AppendStream:
@@ -123,7 +123,7 @@ class Streams(StreamBackend):
             raise RuntimeError(
                 "The Stream Store returned a reference without a store name"
             )
-        self.location = BrookLocation(store=stream.ref.store, stream_id=stream.ref.id)
+        self.location = StreamLocation(store=stream.ref.store, stream_id=stream.ref.id)
         return stream
 
     async def _append(self, *events: AgentEvent) -> None:
@@ -149,13 +149,13 @@ class Streams(StreamBackend):
         if not self._announced:
             # A reader attaching to an idle new agent must see its initial state snapshots.
             assert self.location is not None
-            workflow.upsert_memo({BROOK_STREAM_MEMO: self.location.model_dump()})
+            workflow.upsert_memo({STREAM_MEMO: self.location.model_dump()})
             self._announced = True
 
 
 @asynccontextmanager
 async def activity_publisher(
-    location: BrookLocation, batch_interval: timedelta
+    location: StreamLocation, batch_interval: timedelta
 ) -> AsyncIterator[EventPublisher]:
     from temporalio.nexus.system.stream_service import StreamRef
 
@@ -170,21 +170,21 @@ async def activity_publisher(
 
 
 @dataclass(frozen=True)
-class BrookItem:
+class StreamItem:
     offset: str
     data: AgentEvent
 
 
 def _cursor(offset: bytes) -> str:
-    return "brook:" + offset.hex()
+    return "streams:" + offset.hex()
 
 
 def _offset(cursor: int | str) -> bytes | None:
     if cursor == 0:
         return None
-    if isinstance(cursor, str) and cursor.startswith("brook:"):
+    if isinstance(cursor, str) and cursor.startswith("streams:"):
         try:
-            offset = bytes.fromhex(cursor.removeprefix("brook:"))
+            offset = bytes.fromhex(cursor.removeprefix("streams:"))
         except ValueError as exc:
             raise StreamReadError("Invalid Streams resume cursor") from exc
         if offset and _cursor(offset) == cursor:
@@ -192,9 +192,9 @@ def _offset(cursor: int | str) -> bytes | None:
     raise StreamReadError("Expected zero or a Streams resume cursor")
 
 
-class BrookReader:
+class StreamsReader:
     def __init__(
-        self, client: Client, workflow_id: str, run_id: str, location: BrookLocation
+        self, client: Client, workflow_id: str, run_id: str, location: StreamLocation
     ) -> None:
         from temporalio.nexus.system.stream_service import StreamRef
 
@@ -228,7 +228,7 @@ class BrookReader:
 
     async def subscribe(
         self, *, from_offset: int | str = 0
-    ) -> AsyncGenerator[BrookItem, None]:
+    ) -> AsyncGenerator[StreamItem, None]:
         offset = _offset(from_offset)
         closed = False
         while True:
@@ -249,5 +249,5 @@ class BrookReader:
                 ) from exc
             for record in page.records:
                 offset = record.offset
-                yield BrookItem(_cursor(offset), record.body)
+                yield StreamItem(_cursor(offset), record.body)
             offset = page.last_offset or offset

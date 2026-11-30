@@ -280,7 +280,7 @@ describe("frames outside the root's offset space must not manufacture one", () =
   });
 
   it("does not infer gaps from opaque Streams offsets", () => {
-    const frames = ["brook:01", "brook:ff"].map((offset) =>
+    const frames = ["streams:01", "streams:ff"].map((offset) =>
       frame("reply_delta", offset, { resume_offset: offset, text: "x" })
     );
     assert.deepEqual([...findHistoryGaps(frames)], []);

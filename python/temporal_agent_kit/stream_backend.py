@@ -7,9 +7,9 @@ from collections.abc import AsyncGenerator
 from typing import Protocol
 
 from temporal_agent_kit.agent_protocol import AgentEvent
-from temporal_agent_kit.stream_context import BrookLocation
+from temporal_agent_kit.stream_context import StreamLocation
 
-BROOK_STREAM_MEMO = "agent_kit_brook_stream"
+STREAM_MEMO = "agent_kit_stream"
 
 
 class EventPublisher(Protocol):
@@ -17,7 +17,7 @@ class EventPublisher(Protocol):
 
 
 class StreamBackend(ABC):
-    location: BrookLocation | None = None
+    location: StreamLocation | None = None
 
     @property
     @abstractmethod

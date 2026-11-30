@@ -380,7 +380,7 @@ def create_agent_kit_app(
     @app.get("/api/attach")
     async def attach(
         session_id: str,
-        from_offset: str = Query("0", pattern=r"^(?:[0-9]+|brook:(?:[0-9a-f]{2})+)$"),
+        from_offset: str = Query("0", pattern=r"^(?:[0-9]+|streams:(?:[0-9a-f]{2})+)$"),
     ) -> StreamingResponse:
         try:
             offset = int(from_offset) if from_offset.isdecimal() else from_offset

@@ -51,8 +51,8 @@ with workflow.unsafe.imports_passed_through():
         ToolApprovalPolicy,
     )
     from temporal_agent_kit.event_stream import EventStreamClient
-    from temporal_agent_kit.streams import BROOK_STREAM_MEMO, Streams, _Writer
-    from temporal_agent_kit.stream_context import BrookLocation, TurnStreamContext
+    from temporal_agent_kit.streams import STREAM_MEMO, Streams, _Writer
+    from temporal_agent_kit.stream_context import StreamLocation, TurnStreamContext
     from temporal_agent_kit.subagent_activities import SubagentActivities
 
 
@@ -112,7 +112,7 @@ async def test_cancelled_flush_preserves_pending_write(monkeypatch, blocked):
 
     async def open_stream(self, store):
         await wait_at("open")
-        self.location = BrookLocation(store="memory", stream_id="events")
+        self.location = StreamLocation(store="memory", stream_id="events")
         return SimpleNamespace(append=append)
 
     monkeypatch.setattr(Streams, "_open", open_stream)
@@ -164,7 +164,7 @@ async def test_closed_reader_drains_checkpoints_after_run_id_reuse():
         SimpleNamespace(records=[], last_offset=b"d"),
     ])
     reader = await EventStreamClient(client, "agent").reader()
-    assert [item.offset async for item in reader.subscribe()] == ["brook:62"]
+    assert [item.offset async for item in reader.subscribe()] == ["streams:62"]
     assert [call.kwargs["after_offset"] for call in stream.read_page.await_args_list] == [
         None, b"a", b"c", b"d"
     ]
@@ -175,9 +175,9 @@ async def test_closed_reader_drains_checkpoints_after_run_id_reuse():
         SimpleNamespace(records=[], last_offset=b"c"),
         SimpleNamespace(records=[], last_offset=b"d"),
     ]
-    assert await reader.is_caught_up("brook:62", "brook:64")
+    assert await reader.is_caught_up("streams:62", "streams:64")
     stream.read_page.side_effect = [SimpleNamespace(records=[record], last_offset=b"c")]
-    assert not await reader.is_caught_up("brook:61", "brook:64")
+    assert not await reader.is_caught_up("streams:61", "streams:64")
 
 
 @activity.defn
@@ -250,7 +250,7 @@ async def test_publishers_preserve_event_order_and_resume():
                     AgentMessage(type="echo", payload={"text": "answer"}),
                     result_type=AgentMessageReply,
                 )
-                place = await (await handle.describe()).memo_value(BROOK_STREAM_MEMO)
+                place = await (await handle.describe()).memo_value(STREAM_MEMO)
                 stream = env.client.get_stream(
                     StreamRef(id=place["stream_id"], store=place["store"]),
                     body_type=AgentEvent,
@@ -332,7 +332,7 @@ async def test_client_reads_root_and_child_events(msg_type):
                 ) as replies:
                     async for event, cursor in replies:
                         assert isinstance(event, AgentEvent)
-                        assert isinstance(cursor, str) and cursor.startswith("brook:")
+                        assert isinstance(cursor, str) and cursor.startswith("streams:")
                         events.append(event)
                         cursors.append(cursor)
                 root = events[0].agent_id

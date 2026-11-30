@@ -161,7 +161,7 @@ describe("a workflow Temporal no longer has", () => {
 
 
 describe("attach cursors", () => {
-  it.each([42, "brook:00ff"])("preserves %s in the request", async (cursor) => {
+  it.each([42, "streams:00ff"])("preserves %s in the request", async (cursor) => {
     let query;
     globalThis.fetch = async (url) => {
       query = new URL(String(url), "http://localhost/").searchParams;

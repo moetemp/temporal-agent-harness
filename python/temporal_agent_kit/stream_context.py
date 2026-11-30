@@ -11,7 +11,7 @@ from __future__ import annotations
 from pydantic import BaseModel, Field
 
 
-class BrookLocation(BaseModel):
+class StreamLocation(BaseModel):
     store: str
     stream_id: str
 
@@ -43,4 +43,6 @@ class TurnStreamContext(BaseModel):
         "derive it from ``activity.info()`` (which only knows the workflow_id), and the agent's id "
         "is no longer its workflow_id but a short, parent-assignable handle."
     )
-    brook: BrookLocation | None = Field(default=None, exclude_if=lambda value: value is None)
+    stream_location: StreamLocation | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )

@@ -15,14 +15,14 @@ from temporalio.contrib.workflow_streams import WorkflowStreamClient as Workflow
 
 from temporal_agent_kit.agent_protocol import TURN_EVENTS_TOPIC, AgentEvent
 from temporal_agent_kit.stream_backend import (
-    BROOK_STREAM_MEMO,
+    STREAM_MEMO,
     EventPublisher,
     StreamBackend,
     StreamItem,
     StreamReadError,
     StreamReader,
 )
-from temporal_agent_kit.stream_context import BrookLocation
+from temporal_agent_kit.stream_context import StreamLocation
 
 
 class _WorkflowStreamsBackend(StreamBackend):
@@ -50,14 +50,14 @@ def stream_backend(stream: StreamBackend | WorkflowStream | None) -> StreamBacke
 
 @asynccontextmanager
 async def activity_publisher(
-    location: BrookLocation | None, interval: timedelta
+    location: StreamLocation | None, interval: timedelta
 ) -> AsyncIterator[EventPublisher]:
     if location is not None:
         from temporal_agent_kit.streams import (
-            activity_publisher as brook_publisher,
+            activity_publisher as streams_publisher,
         )
 
-        async with brook_publisher(location, interval) as publisher:
+        async with streams_publisher(location, interval) as publisher:
             yield publisher
     else:
         async with WorkflowStreams.from_within_activity(
@@ -70,15 +70,15 @@ def next_offset(offset: int | str) -> int | str:
     return offset + 1 if isinstance(offset, int) else offset
 
 
-async def brook_location(client: Client, workflow_id: str) -> tuple[BrookLocation, str] | None:
+async def stream_location(client: Client, workflow_id: str) -> tuple[StreamLocation, str] | None:
     handle = client.get_workflow_handle(workflow_id)
     while True:
         description = await handle.describe()
-        value = await description.memo_value(BROOK_STREAM_MEMO, None)
+        value = await description.memo_value(STREAM_MEMO, None)
         if value is None:
             return None
         if value != "opening":
-            return BrookLocation.model_validate(value), description.run_id
+            return StreamLocation.model_validate(value), description.run_id
         if description.status != WorkflowExecutionStatus.RUNNING:
             raise RuntimeError(
                 f"Workflow {workflow_id} ended while opening its event stream"
@@ -127,13 +127,13 @@ class EventStreamClient:
         return cls(client, workflow_id)
 
     async def reader(self) -> StreamReader:
-        resolved = await brook_location(self.client, self.workflow_id)
+        resolved = await stream_location(self.client, self.workflow_id)
         if resolved is None:
             return _WorkflowStreamsReader(self.client, self.workflow_id)
-        from temporal_agent_kit.streams import BrookReader
+        from temporal_agent_kit.streams import StreamsReader
 
         location, run_id = resolved
-        return BrookReader(self.client, self.workflow_id, run_id, location)
+        return StreamsReader(self.client, self.workflow_id, run_id, location)
 
     async def get_offset(self) -> int | str:
         return await (await self.reader()).get_offset()

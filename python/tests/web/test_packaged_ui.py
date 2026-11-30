@@ -141,7 +141,7 @@ class _FakeTemporalClient:
         return self.handle
 
 
-@pytest.mark.parametrize("cursor, expected", [("42", 42), ("brook:00ff", "brook:00ff")])
+@pytest.mark.parametrize("cursor, expected", [("42", 42), ("streams:00ff", "streams:00ff")])
 def test_attach_preserves_backend_cursor(monkeypatch, cursor, expected) -> None:
     offsets = []
 
@@ -176,7 +176,7 @@ def test_attach_preserves_backend_cursor(monkeypatch, cursor, expected) -> None:
     assert data["event_offset"] == (expected if isinstance(expected, str) else expected - 1)
     assert offsets == [expected]
     assert client.get(
-        "/api/attach", params={"session_id": "agent", "from_offset": "brook:0"}
+        "/api/attach", params={"session_id": "agent", "from_offset": "streams:0"}
     ).status_code == 422
     assert offsets == [expected]
 

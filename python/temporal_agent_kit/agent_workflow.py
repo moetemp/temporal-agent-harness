@@ -3020,7 +3020,7 @@ class AgentWorkflowRunner:
         return ctx.model_copy(
             update={
                 "message_id": _CURRENT_MESSAGE_ID.get(),
-                "brook": self._stream.location,
+                "stream_location": self._stream.location,
             }
         )
 
@@ -3564,7 +3564,7 @@ class AgentWorkflowRunner:
             (resolved from the activity context) and the given turn.
         """
         interval = DEFAULT_PUBLISH_BATCH_INTERVAL if batch_interval is None else batch_interval
-        async with activity_publisher(context.brook, interval) as events:
+        async with activity_publisher(context.stream_location, interval) as events:
             yield TurnEventPublisher(events, context)
 
     # -- Steering -------------------------------------------------------------
