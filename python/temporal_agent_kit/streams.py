@@ -212,19 +212,7 @@ class StreamsReader:
 
     async def is_caught_up(self, cursor: int | str, head: int | str) -> bool:
         offset, limit = _offset(cursor), _offset(head)
-        if offset == limit:
-            return True
-        if offset is None:
-            return False
-        # A described head can be a checkpoint after the last Record.
-        while True:
-            page = await self._stream.read_page(after_offset=offset, max_records=1)
-            if page.records:
-                return limit is None or page.records[0].offset > limit
-            next_offset = page.last_offset
-            if not next_offset or next_offset == offset or limit is None or next_offset >= limit:
-                return True
-            offset = next_offset
+        return (offset or b"") >= (limit or b"")
 
     async def subscribe(
         self, *, from_offset: int | str = 0
@@ -237,12 +225,11 @@ class StreamsReader:
                     after_offset=offset, wait=None if closed else timedelta(seconds=1)
                 )
                 if not page.records:
-                    if closed and (not page.last_offset or page.last_offset == offset):
+                    if closed:
                         return
                     # A final append may land between the empty read and workflow completion.
-                    if not closed:
-                        info = await self._workflow.describe()
-                        closed = info.status != WorkflowExecutionStatus.RUNNING
+                    info = await self._workflow.describe()
+                    closed = info.status != WorkflowExecutionStatus.RUNNING
             except Exception as exc:
                 raise StreamReadError(
                     f"Could not read event stream {self._stream.ref.id}"
@@ -250,4 +237,3 @@ class StreamsReader:
             for record in page.records:
                 offset = record.offset
                 yield StreamItem(_cursor(offset), record.body)
-            offset = page.last_offset or offset

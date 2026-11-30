@@ -28,7 +28,6 @@ with workflow.unsafe.imports_passed_through():
         from temporalio.api.streamservice.v1 import (
             AppendRecordsRequest,
             AppendRecordsResponse,
-            ReadRecordsRequest,
         )
         from temporalio.client import StreamConfig
         from temporalio.nexus.system.stream_service import StreamRef
@@ -64,35 +63,6 @@ class SlowWorkflowStore(MemoryStreamStore):
         if request.producer.HasField("workflow"):
             await asyncio.sleep(0.05)
         return await super().append_records(request, request_id=request_id)
-
-
-class CheckpointStore(MemoryStreamStore):
-    """The head can be a Store entry immediately after the newest Record."""
-
-    def __init__(self):
-        super().__init__()
-        self.preceding_record = {}
-
-    async def describe_stream(self, request):
-        result = await super().describe_stream(request)
-        if result.last_offset:
-            record = result.last_offset
-            result.last_offset = record + b"\0"
-            self.preceding_record[request.stream_id, result.last_offset] = record
-        return result
-
-    async def read_records(self, request):
-        checkpoint = request.after_offset
-        record = self.preceding_record.get((request.stream_id, checkpoint))
-        if record is None:
-            return await super().read_records(request)
-        resumed = ReadRecordsRequest()
-        resumed.CopyFrom(request)
-        resumed.after_offset = record
-        result = await super().read_records(resumed)
-        if not result.records:
-            result.last_offset = checkpoint
-        return result
 
 
 @pytest.mark.parametrize("blocked", ["open", "append"])
@@ -140,7 +110,7 @@ async def test_cancelled_write_sets_failed():
     assert writer.failed
 
 
-async def test_closed_reader_drains_checkpoints_after_run_id_reuse():
+async def test_closed_reader_drains_final_records_after_workflow_id_reuse():
     selected = SimpleNamespace(
         run_id="original",
         memo_value=AsyncMock(return_value={"stream_id": "events", "store": "memory"}),
@@ -158,26 +128,23 @@ async def test_closed_reader_drains_checkpoints_after_run_id_reuse():
     record = SimpleNamespace(offset=b"b", body=Mock(spec=AgentEvent))
     stream = client.get_stream.return_value
     stream.read_page = AsyncMock(side_effect=[
-        SimpleNamespace(records=[], last_offset=b"a"),
-        SimpleNamespace(records=[record], last_offset=b"c"),
-        SimpleNamespace(records=[], last_offset=b"d"),
-        SimpleNamespace(records=[], last_offset=b"d"),
+        SimpleNamespace(records=[]),
+        SimpleNamespace(records=[record]),
+        SimpleNamespace(records=[]),
     ])
     reader = await EventStreamClient(client, "agent").reader()
     assert [item.offset async for item in reader.subscribe()] == ["streams:62"]
     assert [call.kwargs["after_offset"] for call in stream.read_page.await_args_list] == [
-        None, b"a", b"c", b"d"
+        None, None, b"b"
     ]
     current.describe.assert_awaited_once()
     original.describe.assert_awaited_once()
 
-    stream.read_page.side_effect = [
-        SimpleNamespace(records=[], last_offset=b"c"),
-        SimpleNamespace(records=[], last_offset=b"d"),
-    ]
-    assert await reader.is_caught_up("streams:62", "streams:64")
-    stream.read_page.side_effect = [SimpleNamespace(records=[record], last_offset=b"c")]
-    assert not await reader.is_caught_up("streams:61", "streams:64")
+    assert await reader.is_caught_up("streams:62", "streams:62")
+    assert await reader.is_caught_up("streams:62", "streams:61")
+    assert not await reader.is_caught_up("streams:62", "streams:6200")
+    assert await reader.is_caught_up(0, 0)
+    assert not await reader.is_caught_up(0, "streams:62")
 
 
 @activity.defn
@@ -305,7 +272,7 @@ async def test_publishers_preserve_event_order_and_resume():
 
 @pytest.mark.parametrize("msg_type", ["echo", "delegate"])
 async def test_client_reads_root_and_child_events(msg_type):
-    config = StreamConfig(stores=[CheckpointStore()])
+    config = StreamConfig(stores=[MemoryStreamStore()])
     async with await WorkflowEnvironment.start_local(
         data_converter=pydantic_data_converter, stream_config=config
     ) as env:
