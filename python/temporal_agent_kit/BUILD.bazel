@@ -39,6 +39,7 @@ py_library(
     ],
     deps = [
         ":__init__",
+        ":workflow_streams",
         "//python/temporal_agent_kit/ai_sdks:__init__",
         "//python/temporal_agent_kit/ai_sdks:pydantic_ai",
         "//python/temporal_agent_kit/ai_sdks:typesafe",
@@ -142,6 +143,7 @@ py_library(
         ":steering",
         ":stream_backend",
         ":stream_context",
+        ":streams",
         "//python/temporal_agent_kit/agent_protocol:__init__",
         "//python/temporal_agent_kit/state:__init__",
         "//python/temporal_agent_kit/state:decl",
@@ -228,6 +230,18 @@ py_library(
     deps = [
         ":stream_backend",
         ":stream_context",
+        "//python/temporal_agent_kit/agent_protocol:__init__",
+        "@pypi//temporalio",
+    ],
+)
+
+py_library(
+    name = "workflow_streams",
+    srcs = ["workflow_streams.py"],
+    imports = [".."],
+    visibility = ["//python:__subpackages__"],
+    deps = [
+        ":stream_backend",
         "//python/temporal_agent_kit/agent_protocol:__init__",
         "@pypi//temporalio",
     ],

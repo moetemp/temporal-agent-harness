@@ -15,10 +15,10 @@ from datetime import timedelta
 from pathlib import PurePosixPath
 
 from temporalio import activity, workflow
-from temporalio.contrib.workflow_streams import WorkflowStream
 from temporalio.exceptions import ApplicationError
 
 with workflow.unsafe.imports_passed_through():
+    from temporal_agent_kit.workflow_streams import WorkflowStreams
     from temporal_agent_kit import agent
     from temporal_agent_kit.agent_protocol import (
         AgentConfig,
@@ -107,7 +107,7 @@ class CodeModeVfsE2EParentWorkflow:
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=WorkflowStream(),
+            stream=WorkflowStreams(),
             approval_policy_default=ToolApprovalPolicy.dangerously_skip_all(),
         )
         self._run_code = agent.code_mode_tool(

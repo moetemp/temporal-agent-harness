@@ -26,12 +26,12 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 
 from temporalio import workflow
-from temporalio.contrib.workflow_streams import WorkflowStream
 
 with workflow.unsafe.imports_passed_through():
     from agents import Agent as OpenAIAgent
     from agents import ModelSettings, Runner, TResponseInputItem
 
+    from temporal_agent_kit.workflow_streams import WorkflowStreams
     from temporal_agent_kit.ai_sdks.openai_agents import as_openai_agent_tool
     from temporal_agent_kit import agent
     from temporal_agent_kit.agent import Injected
@@ -152,7 +152,7 @@ class DagBuilderAgentWorkflow:
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=WorkflowStream(),
+            stream=WorkflowStreams(),
             # The editor tools and run_agent are inherently safe (the user's own editor, and
             # simulated step tools), so nothing waits on a click.
             approval_policy_default=ToolApprovalPolicy.allow_inherently_safe(),

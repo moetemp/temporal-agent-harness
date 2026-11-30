@@ -22,10 +22,11 @@ from mcp import types
 from temporalio import workflow
 from temporalio.client import Client, WorkflowHandle
 from temporalio.contrib.pydantic import pydantic_data_converter
-from temporalio.contrib.workflow_streams import WorkflowStream, WorkflowStreamClient
+from temporalio.contrib.workflow_streams import WorkflowStreamClient
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import UnsandboxedWorkflowRunner, Worker
 
+from temporal_agent_kit.workflow_streams import WorkflowStreams
 from temporal_agent_kit.ai_sdks.openai_agents import (
     as_kit_mcp_server,
     as_openai_agent_tool,
@@ -103,7 +104,7 @@ class SteeringProbeAgent:
     def __init__(self, config: AgentConfig) -> None:
         self.runner = AgentWorkflowRunner(
             config,
-            stream=WorkflowStream(),
+            stream=WorkflowStreams(),
             approval_policy_default=ToolApprovalPolicy.dangerously_skip_all(),
         )
         self.steered = False

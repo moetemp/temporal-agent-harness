@@ -27,13 +27,14 @@ import httpx2
 import pytest
 from pydantic import BaseModel
 from temporalio.contrib.pydantic import pydantic_data_converter
-from temporalio.contrib.workflow_streams import WorkflowStream, WorkflowStreamClient
+from temporalio.contrib.workflow_streams import WorkflowStreamClient
 from temporalio.client import WorkflowUpdateStage
 from temporalio.testing import WorkflowEnvironment
 from temporalio.typesafe import SystemOneResult, TypeSafePlugin
 from temporalio.worker import UnsandboxedWorkflowRunner, Worker
 from typesafe_sdk import AsyncTypeSafeClient, Choice, Noul, RetryPolicy, SystemOneResponse
 
+from temporal_agent_kit.workflow_streams import WorkflowStreams
 from temporal_agent_kit.ai_sdks.jev import (
     DEFAULT_JEV_MODEL,
     JevApprovalAnswer,
@@ -491,7 +492,7 @@ class JevApprovalProbeAgent:
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=WorkflowStream(),
+            stream=WorkflowStreams(),
             approval_policy_default=ToolApprovalPolicy.auto_mode(),
             auto_approval_criteria_default=_PROBE_CRITERIA,
             auto_mode_evaluator=jev_evaluator(),

@@ -20,12 +20,12 @@ in ``agents.toml`` and driven by the packaged web app. See ``README.md``.
 from __future__ import annotations
 
 from temporalio import workflow
-from temporalio.contrib.workflow_streams import WorkflowStream
 
 with workflow.unsafe.imports_passed_through():
     from pydantic_ai import Agent
     from pydantic_ai.messages import ModelMessage
 
+    from temporal_agent_kit.workflow_streams import WorkflowStreams
     from temporal_agent_kit.ai_sdks.pydantic_ai import (
         KitDeps,
         TemporalAgentKitDurability,
@@ -86,7 +86,7 @@ class PydanticAIHelloAgentWorkflow:
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=WorkflowStream(),
+            stream=WorkflowStreams(),
             # Hello-world stance: don't gate tool calls. A caller can tighten this per session via
             # AgentConfig.approval_policy.
             approval_policy_default=ToolApprovalPolicy.dangerously_skip_all(),

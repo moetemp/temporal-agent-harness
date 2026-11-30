@@ -10,10 +10,10 @@ self._runner = AgentWorkflowRunner(
 )
 ```
 
-To use Workflow Streams, pass `stream=WorkflowStream()` from
-`temporalio.contrib.workflow_streams`. Existing examples that pass this argument
-keep that choice. Workflow Streams needs no separate Store.
+To use Workflow Streams, pass `stream=WorkflowStreams()` from
+`temporal_agent_kit.workflow_streams`. Workflow Streams needs no separate Store.
 
+`Streams` and `WorkflowStreams` implement `StreamBackend`.
 Both backends use the same publishing and reader interfaces. Each agent has its own
 stream. Subagents keep the existing dispatch, reply, and merge behavior.
 

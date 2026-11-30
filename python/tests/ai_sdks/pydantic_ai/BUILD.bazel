@@ -24,6 +24,7 @@ agent_kit_pytest_test(
         "//python/temporal_agent_kit:agent",
         "//python/temporal_agent_kit:agent_workflow",
         "//python/temporal_agent_kit:plugin",
+        "//python/temporal_agent_kit:workflow_streams",
         "//python/temporal_agent_kit/agent_protocol:__init__",
         "//python/temporal_agent_kit/ai_sdks:pydantic_ai",
         "//python/tests:conftest",
@@ -40,6 +41,7 @@ agent_kit_pytest_test(
     deps = [
         "//python/temporal_agent_kit:agent",
         "//python/temporal_agent_kit:agent_workflow",
+        "//python/temporal_agent_kit:workflow_streams",
         "//python/temporal_agent_kit/agent_protocol:__init__",
         "//python/temporal_agent_kit/ai_sdks:pydantic_ai",
         "//python/tests:conftest",

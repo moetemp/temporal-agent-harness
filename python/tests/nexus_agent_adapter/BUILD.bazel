@@ -7,6 +7,7 @@ agent_kit_pytest_test(
     deps = [
         "//python/temporal_agent_kit:__init__",
         "//python/temporal_agent_kit:agent",
+        "//python/temporal_agent_kit:workflow_streams",
         "//python/temporal_agent_kit/agent_protocol:__init__",
         "//python/temporal_agent_kit/nexus_agent_adapter:handler",
         "//python/temporal_agent_kit/nexus_agent_adapter/generated:__init__",

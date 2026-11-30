@@ -38,7 +38,7 @@ class PlannerAgent:
 
     @agent.init
     def __init__(self, config: AgentConfig) -> None:
-        self._runner = AgentWorkflowRunner(config, stream=WorkflowStream(), ...)
+        self._runner = AgentWorkflowRunner(config, stream=WorkflowStreams(), ...)
 
     @agent.accepts
     async def make_plan(self, message: TextMessage) -> TextReply:

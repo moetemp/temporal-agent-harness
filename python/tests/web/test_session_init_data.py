@@ -18,8 +18,8 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
-from temporalio.contrib.workflow_streams import WorkflowStream
 
+from temporal_agent_kit.workflow_streams import WorkflowStreams
 from temporal_agent_kit import AgentWorkflowRunner, agent
 from temporal_agent_kit.agent_protocol import (
     AgentConfig,
@@ -62,7 +62,7 @@ class BriefedAgent:
     def __init__(self, config: AgentConfig, brief: Brief) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=WorkflowStream(),
+            stream=WorkflowStreams(),
             approval_policy_default=ToolApprovalPolicy.dangerously_skip_all(),
         )
 

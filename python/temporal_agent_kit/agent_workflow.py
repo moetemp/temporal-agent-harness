@@ -43,7 +43,6 @@ from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 from pydantic_core import PydanticSerializationError, to_jsonable_python
 from temporalio import activity, workflow
 from temporalio.common import VersioningBehavior
-from temporalio.contrib.workflow_streams import WorkflowStream
 from temporalio.exceptions import ActivityError, ApplicationError
 from temporalio.workflow import ActivityConfig
 
@@ -118,7 +117,8 @@ from temporal_agent_kit.agent_protocol import (
     title_from_message,
 )
 
-from temporal_agent_kit.event_stream import activity_publisher, stream_backend
+from temporal_agent_kit.event_stream import activity_publisher
+from temporal_agent_kit.streams import Streams
 from temporal_agent_kit.stream_backend import EventPublisher, StreamBackend
 
 # TurnStreamContext (the activity-side stream-publishing carrier this runner builds + consumes)
@@ -1967,7 +1967,7 @@ class AgentWorkflowRunner:
         self,
         config: AgentConfig,
         *,
-        stream: WorkflowStream | StreamBackend | None = None,
+        stream: StreamBackend | None = None,
         approval_policy_default: ToolApprovalPolicy,
         auto_approval_criteria_default: AutoApprovalCriteria | None = None,
         auto_mode_evaluator: AutoModeEvaluator | None = None,
@@ -1981,7 +1981,7 @@ class AgentWorkflowRunner:
             )
 
         Events go to the client's configured Stream Store by default. Pass
-        ``stream=WorkflowStream()`` to publish to a workflow-owned log.
+        ``stream=WorkflowStreams()`` to publish to a workflow-owned log.
 
         ``config`` is the standardized agent input; the runner resolves each universal
         knob as *the caller's config value if given, else the agent's default*
@@ -2053,7 +2053,7 @@ class AgentWorkflowRunner:
         # generates its own. workflow.uuid4 is deterministic in-workflow (offline unit tests patch
         # it). Distinct from the full workflow_id, which the model/UI never needs to reproduce.
         self._agent_id: str = config.agent_id or workflow.uuid4().hex[:AGENT_ID_LENGTH]
-        self._stream = stream_backend(stream)
+        self._stream = Streams() if stream is None else stream
         self._events = self._stream.publisher
         _assert_async_auto_mode_evaluator(auto_mode_evaluator)
         _assert_auto_mode_has_an_evaluator(approval_policy, auto_mode_evaluator)

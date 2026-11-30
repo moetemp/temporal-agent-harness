@@ -16,6 +16,7 @@ py_library(
     deps = [
         "//python/temporal_agent_kit:agent",
         "//python/temporal_agent_kit:agent_workflow",
+        "//python/temporal_agent_kit:workflow_streams",
         "//python/temporal_agent_kit/agent_protocol:__init__",
         "@pypi//pydantic",
         "@pypi//temporalio",
@@ -31,6 +32,7 @@ py_library(
         ":_code_mode_e2e_parent",
         "//python/temporal_agent_kit:agent",
         "//python/temporal_agent_kit:agent_workflow",
+        "//python/temporal_agent_kit:workflow_streams",
         "//python/temporal_agent_kit/agent_protocol:__init__",
         "@pypi//temporalio",
     ],
@@ -46,6 +48,7 @@ py_library(
         "//python/temporal_agent_kit:agent",
         "//python/temporal_agent_kit:agent_workflow",
         "//python/temporal_agent_kit:subagent_toolset",
+        "//python/temporal_agent_kit:workflow_streams",
         "//python/temporal_agent_kit/agent_protocol:__init__",
         "@pypi//pydantic",
         "@pypi//temporalio",

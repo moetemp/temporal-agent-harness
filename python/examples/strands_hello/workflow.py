@@ -26,9 +26,9 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from temporalio import workflow
-from temporalio.contrib.workflow_streams import WorkflowStream
 
 with workflow.unsafe.imports_passed_through():
+    from temporal_agent_kit.workflow_streams import WorkflowStreams
     from temporal_agent_kit.ai_sdks.strands_agents import TemporalSandbox
     from temporal_agent_kit.ai_sdks.strands_agents import (
         as_strands_tool,
@@ -90,7 +90,7 @@ class StrandsHelloAgentWorkflow:
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=WorkflowStream(),
+            stream=WorkflowStreams(),
             # The weather, time and ask-the-user tools are inherently safe and run freely. The
             # sandbox tools are not, so each of their calls waits for a person's approval.
             approval_policy_default=ToolApprovalPolicy.allow_inherently_safe(),

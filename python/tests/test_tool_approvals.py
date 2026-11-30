@@ -34,10 +34,11 @@ import pytest_asyncio
 from temporalio import workflow
 from temporalio.client import Client
 from temporalio.contrib.pydantic import pydantic_data_converter
-from temporalio.contrib.workflow_streams import WorkflowStream, WorkflowStreamClient
+from temporalio.contrib.workflow_streams import WorkflowStreamClient
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import UnsandboxedWorkflowRunner, Worker
 
+from temporal_agent_kit.workflow_streams import WorkflowStreams
 from temporal_agent_kit import AgentWorkflowRunner, agent
 from temporal_agent_kit.agent import (
     AutoApprovalCriteria,
@@ -176,7 +177,7 @@ class ApprovalProbeAgent(_BaseProbe):
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=WorkflowStream(),
+            stream=WorkflowStreams(),
             # Safe-by-default baseline: gate everything. Tests relax it per session via
             # AgentConfig.approval_policy.
             approval_policy_default=ToolApprovalPolicy.always_require_human_approval(),
@@ -217,7 +218,7 @@ class EvaluatorProbeAgent(_BaseProbe):
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=WorkflowStream(),
+            stream=WorkflowStreams(),
             approval_policy_default=ToolApprovalPolicy.auto_mode(),
             auto_approval_criteria_default=_EVALUATED,
             auto_mode_evaluator=_approve_gated_activity_tool,
@@ -238,7 +239,7 @@ class VerdictEvaluatorProbeAgent(_BaseProbe):
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=WorkflowStream(),
+            stream=WorkflowStreams(),
             approval_policy_default=ToolApprovalPolicy.auto_mode(),
             auto_approval_criteria_default=_EVALUATED,
             auto_mode_evaluator=_verdict_evaluator,
@@ -264,7 +265,7 @@ class SlowEvaluatorProbeAgent(_BaseProbe):
         self._evaluator_cancelled = False
         self._runner = AgentWorkflowRunner(
             config,
-            stream=WorkflowStream(),
+            stream=WorkflowStreams(),
             approval_policy_default=ToolApprovalPolicy.auto_mode(),
             auto_approval_criteria_default=_EVALUATED,
             auto_mode_evaluator=self._deny_once_released,
@@ -303,7 +304,7 @@ class NonsenseEvaluatorProbeAgent(_BaseProbe):
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=WorkflowStream(),
+            stream=WorkflowStreams(),
             approval_policy_default=ToolApprovalPolicy.auto_mode(),
             auto_approval_criteria_default=_EVALUATED,
             auto_mode_evaluator=_nonsense_evaluator,
@@ -323,7 +324,7 @@ class BrokenEvaluatorProbeAgent(_BaseProbe):
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=WorkflowStream(),
+            stream=WorkflowStreams(),
             approval_policy_default=ToolApprovalPolicy.auto_mode(),
             auto_approval_criteria_default=_EVALUATED,
             auto_mode_evaluator=_exploding_evaluator,

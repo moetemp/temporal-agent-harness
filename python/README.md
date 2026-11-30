@@ -362,7 +362,7 @@ to try out new Agent Kit capabilities.
 ## Event streaming
 
 Streams is the Python runner default when `stream` is omitted. It requires a configured
-Stream Store. Pass `stream=WorkflowStream()` to use Workflow Streams.
+Stream Store. Pass `stream=WorkflowStreams()` to use Workflow Streams.
 See [backend setup and resume](../docs/guides/streams.md).
 
 ## A taste
@@ -371,9 +371,9 @@ See [backend setup and resume](../docs/guides/streams.md).
 from datetime import timedelta
 
 from pydantic import BaseModel
-from temporalio.contrib.workflow_streams import WorkflowStream
 from temporalio.workflow import ActivityConfig
 
+from temporal_agent_kit.workflow_streams import WorkflowStreams
 from temporal_agent_kit import AgentWorkflowRunner, agent
 from temporal_agent_kit.agent_protocol import AgentConfig, MidTurn, ToolApprovalPolicy
 
@@ -417,7 +417,7 @@ class TravelAgent:
         # statically declare themselves inherently safe.
         self._runner = AgentWorkflowRunner(
             config,
-            stream=WorkflowStream(),
+            stream=WorkflowStreams(),
             approval_policy_default=ToolApprovalPolicy.allow_inherently_safe(),
         )
         # Optional, so a caller may start it without a profile. Declare it without the
@@ -449,7 +449,7 @@ agent once no one has talked to it for that long:
 ```python
 self._runner = AgentWorkflowRunner(
     config,
-    stream=WorkflowStream(),
+    stream=WorkflowStreams(),
     approval_policy_default=ToolApprovalPolicy.allow_inherently_safe(),
     close_after_idle_default=timedelta(minutes=30),
 )

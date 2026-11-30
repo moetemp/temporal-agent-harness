@@ -10,42 +10,17 @@ from datetime import timedelta
 from typing import cast
 
 from temporalio.client import Client, WorkflowExecutionStatus
-from temporalio.contrib.workflow_streams import WorkflowStream
-from temporalio.contrib.workflow_streams import WorkflowStreamClient as WorkflowStreams
+from temporalio.contrib.workflow_streams import WorkflowStreamClient
 
 from temporal_agent_kit.agent_protocol import TURN_EVENTS_TOPIC, AgentEvent
 from temporal_agent_kit.stream_backend import (
     STREAM_MEMO,
     EventPublisher,
-    StreamBackend,
     StreamItem,
     StreamReadError,
     StreamReader,
 )
 from temporal_agent_kit.stream_context import StreamLocation
-
-
-class _WorkflowStreamsBackend(StreamBackend):
-    def __init__(self, stream: WorkflowStream) -> None:
-        self._stream = stream
-        self._topic = stream.topic(TURN_EVENTS_TOPIC, type=AgentEvent)
-
-    @property
-    def publisher(self) -> EventPublisher:
-        return self._topic
-
-    def accepted_offset(self) -> int:
-        return self._stream._on_offset()
-
-
-def stream_backend(stream: StreamBackend | WorkflowStream | None) -> StreamBackend:
-    if stream is None:
-        from temporal_agent_kit.streams import Streams
-
-        return Streams()
-    if isinstance(stream, StreamBackend):
-        return stream
-    return _WorkflowStreamsBackend(stream)
 
 
 @asynccontextmanager
@@ -60,7 +35,7 @@ async def activity_publisher(
         async with streams_publisher(location, interval) as publisher:
             yield publisher
     else:
-        async with WorkflowStreams.from_within_activity(
+        async with WorkflowStreamClient.from_within_activity(
             batch_interval=interval
         ) as client:
             yield client.topic(TURN_EVENTS_TOPIC, type=AgentEvent)
@@ -88,7 +63,7 @@ async def stream_location(client: Client, workflow_id: str) -> tuple[StreamLocat
 
 class _WorkflowStreamsReader:
     def __init__(self, client: Client, workflow_id: str) -> None:
-        self._stream = WorkflowStreams.create(client, workflow_id)
+        self._stream = WorkflowStreamClient.create(client, workflow_id)
 
     async def get_offset(self) -> int:
         return await self._stream.get_offset()

@@ -34,7 +34,6 @@ from typing import Literal
 
 from pydantic import BaseModel
 from temporalio import workflow
-from temporalio.contrib.workflow_streams import WorkflowStream
 from temporalio.workflow import ActivityConfig
 
 with workflow.unsafe.imports_passed_through():
@@ -46,6 +45,7 @@ with workflow.unsafe.imports_passed_through():
     )
     from google.genai.client import AsyncClient
 
+    from temporal_agent_kit.workflow_streams import WorkflowStreams
     from temporal_agent_kit.ai_sdks.google_genai_plugin import (
         InteractionConversation,
         function_param,
@@ -194,7 +194,7 @@ class AutoModeTravelAgentWorkflow:
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=WorkflowStream(),
+            stream=WorkflowStreams(),
             # Demo stance: every tool call that reaches the outside world is gated — the
             # `run_travel_code` tool and each travel host call the script makes — and put to
             # the evaluator first. The trip-board tools are pre-approved by name, ABOVE auto

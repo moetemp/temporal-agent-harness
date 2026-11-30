@@ -31,12 +31,12 @@ from __future__ import annotations
 import os
 
 from temporalio import workflow
-from temporalio.contrib.workflow_streams import WorkflowStream
 
 with workflow.unsafe.imports_passed_through():
     from agents import Agent as OpenAIAgent
     from agents import Runner, TResponseInputItem
 
+    from temporal_agent_kit.workflow_streams import WorkflowStreams
     from temporal_agent_kit.ai_sdks.openai_agents.workflow import stateless_mcp_server
     from temporal_agent_kit.ai_sdks.openai_agents import as_openai_agent_tools
     from temporal_agent_kit import agent
@@ -92,7 +92,7 @@ class ReactAgentWorkflow:
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=WorkflowStream(),
+            stream=WorkflowStreams(),
             # No human-in-the-loop yet — don't gate tool calls (demo4-hitl will tighten this).
             # A caller can still override per session via AgentConfig.approval_policy.
             approval_policy_default=ToolApprovalPolicy.dangerously_skip_all(),
