@@ -21,7 +21,7 @@ stream. Subagents keep the existing dispatch, reply, and merge behavior.
 
 Streams needs the experimental
 [Python Streams SDK](https://github.com/temporalio/sdk-python/pull/2129).
-Redis support comes from [sdk-streams](https://github.com/temporal-community/sdk-streams/pull/8)
+Redis support comes from [sdk-streams](https://github.com/temporal-community/sdk-streams/pull/13)
 and requires Redis 7.0 or later. Build and install both packages in your application environment.
 
 Repository checks use Bazel's pinned SDK. Installing packages in a local Python environment
