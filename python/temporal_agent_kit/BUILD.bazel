@@ -143,7 +143,7 @@ py_library(
         ":steering",
         ":stream_backend",
         ":stream_context",
-        ":streams",
+        ":workflow_streams",
         "//python/temporal_agent_kit/agent_protocol:__init__",
         "//python/temporal_agent_kit/state:__init__",
         "//python/temporal_agent_kit/state:decl",

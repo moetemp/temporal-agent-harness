@@ -1,16 +1,21 @@
 # Choose the event backend
 
-Python agents use Streams when `AgentWorkflowRunner` omits `stream`.
-Streams needs a Stream Store configured on the Temporal client.
+Python agents use Workflow Streams when `AgentWorkflowRunner` omits `stream`.
+Workflow Streams needs no separate Store.
+
+To use Streams, configure a Store on the Temporal client and select it explicitly.
 
 ```python
+from temporal_agent_kit.streams import Streams
+
 self._runner = AgentWorkflowRunner(
     config,
+    stream=Streams(),
     approval_policy_default=ToolApprovalPolicy.allow_inherently_safe(),
 )
 ```
 
-To use Workflow Streams, pass `stream=WorkflowStreams()` from
+To select Workflow Streams explicitly, pass `stream=WorkflowStreams()` from
 `temporal_agent_kit.workflow_streams`. Workflow Streams needs no separate Store.
 
 `Streams` and `WorkflowStreams` implement `StreamBackend`.
@@ -51,7 +56,7 @@ matching config to `create_agent_kit_app(stream_config=stream_config, ...)`.
 The packaged CLI does not expose Store configuration. Use the app factory for Streams.
 
 To select a specific configured Store, pass `stream=Streams(store="store-name")`
-from `temporal_agent_kit.streams`. The default uses the SDK's Store selection.
+from `temporal_agent_kit.streams`. `Streams()` uses the SDK's Store selection.
 The Workflow memo records the resolved location so readers use the same Store.
 `MemoryStreamStore` is useful for tests where the Worker and reader share one process.
 

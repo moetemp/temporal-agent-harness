@@ -161,6 +161,7 @@ class StreamsProbe:
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
+            stream=Streams(),
             approval_policy_default=ToolApprovalPolicy.dangerously_skip_all(),
         )
 
