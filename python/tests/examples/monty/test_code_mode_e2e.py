@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 import uuid
 from collections import defaultdict
@@ -318,12 +319,13 @@ async def test_a_runaway_script_is_stopped_and_replays_without_running_again(cli
     assert reply.startswith("Script error (TimeoutError: the script ran for more than 1s"), reply
 
     history = await handle.fetch_history()
-    markers = [
-        e.marker_recorded_event_attributes
-        for e in history.events
-        if e.HasField("marker_recorded_event_attributes")
+    patch_ids = [
+        json.loads(marker.details["patch-data"].payloads[0].data)["id"]
+        for event in history.events
+        if (marker := event.marker_recorded_event_attributes).marker_name == "core_patch"
     ]
-    assert len(markers) == 1
+    timeout_prefix = "temporal-agent-kit/code-mode/timed-out/"
+    assert sum(key.startswith(timeout_prefix) for key in patch_ids) == 1
 
     started = time.monotonic()
     await _replay(handle)
