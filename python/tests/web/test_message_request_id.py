@@ -9,6 +9,7 @@ from __future__ import annotations
 import pytest
 from fastapi.testclient import TestClient
 
+from temporal_agent_kit.agent_protocol import AgentMessageReply, MessageDisposition
 from temporal_agent_kit.web import create_agent_kit_app
 from temporal_agent_kit.web.memory_registry_store import in_memory_registry_store
 
@@ -26,15 +27,10 @@ class _RecordingAgentClient:
             {"msg_type": msg_type, "payload": payload, "update_id": update_id}
         )
 
-        from dataclasses import dataclass
-
-        @dataclass
-        class _Reply:
-            message_id: str = "m1"
-            turn_id: str = "t1"
-            turn_number: int = 1
-
-        return _Reply()
+        return AgentMessageReply(
+            message_id="m1", turn_id="t1", turn_number=1,
+            disposition=MessageDisposition.OPENED,
+        )
 
 
 @pytest.fixture

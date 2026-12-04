@@ -42,6 +42,7 @@ agent_kit_pytest_test(
     srcs = ["test_message_request_id.py"],
     imports = ["../.."],
     deps = [
+        "//python/temporal_agent_kit/agent_protocol:__init__",
         "//python/temporal_agent_kit/web:__init__",
         "//python/temporal_agent_kit/web:memory_registry_store",
         "//python/tests:conftest",
