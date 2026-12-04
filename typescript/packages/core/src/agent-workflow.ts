@@ -19,6 +19,7 @@ import {
   defineUpdate,
   getExternalWorkflowHandle,
   log,
+  patched,
   proxyActivities,
   setHandler,
   startChild,
@@ -58,6 +59,8 @@ import {
   type AgentConfig,
   type AgentEvent,
   type AgentMessageReply,
+  workflowCursor,
+  workflowOffset,
   type AgentStatus,
   type AgentStreamItem,
   type AutoApprovalContext,
@@ -210,6 +213,9 @@ export class AgentWorkflowRunner {
     // 0 is "never", kept as null from here on so there is one spelling.
     this.#closeAfterIdleMs = closeAfterIdleMs > 0 ? closeAfterIdleMs : null;
     this.stream = new WorkflowStream();
+    if (patched("agent-kit-declare-workflow-streams")) {
+      upsertMemo({ agent_kit_stream: { transport: "workflow_streams" } });
+    }
     this.#events = this.stream.topic<AgentEvent>(TURN_EVENTS_TOPIC);
     // Before any handler is installed: a buffered first message is dispatched by setHandler, and
     // its message_accepted must not precede the state snapshots.
@@ -247,6 +253,7 @@ export class AgentWorkflowRunner {
     return {
       turn_id: this.#currentTurnId,
       turn_number: this.#currentTurn,
+      stream_location: { transport: "workflow_streams" },
       message_id: messageIdStore.getStore() ?? null,
       agent_id: this.agentId,
     };
@@ -608,7 +615,7 @@ export class AgentWorkflowRunner {
 
   #handleSendAgentMessage(raw: unknown): AgentMessageReply {
     const message = AgentMessageSchema.parse(raw);
-    const acceptedOffset = this.#streamHead();
+    const acceptedOffset = workflowCursor(this.#streamHead());
     const handler = this.#handlers[message.type]!;
     const messageId = uuid4();
     let turnId: string;
@@ -1126,7 +1133,7 @@ export class AgentWorkflowRunner {
         child_workflow_id: inst.workflow_id,
         type: msgType,
         payload,
-        from_offset: inst.last_consumed_offset,
+        from_offset: workflowCursor(inst.last_consumed_offset),
         handle: inst.handle,
         agent_key: inst.agent_key,
         parent_stream_context: ctx,
@@ -1155,7 +1162,7 @@ export class AgentWorkflowRunner {
         }
         throw e;
       }
-      inst.last_consumed_offset = result.consumed_offset;
+      inst.last_consumed_offset = workflowOffset(result.consumed_offset);
       this.#publishReplyReceived(inst, msgType, result.turn_number, "ok");
       return result.output;
     } finally {

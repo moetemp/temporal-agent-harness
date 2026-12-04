@@ -14,6 +14,7 @@ import type {
   OKFGraph,
   OKFGraphRequest,
   RegisterAgentsResponse,
+  ResumeOffset,
   Session,
   SessionsPage,
   SubmitMessageResponse,
@@ -215,11 +216,13 @@ export class HttpAgentApi implements AgentApi {
 
   async *attach(
     sessionId: WorkflowId,
-    fromOffset = 0,
+    fromOffset: ResumeOffset = "",
     signal?: AbortSignal
   ): AsyncIterable<AgentSseFrame> {
+    const query = new URLSearchParams({ session_id: sessionId });
+    if (fromOffset) query.set("from_offset", fromOffset);
     const response = await fetch(
-      apiPath(`attach?session_id=${encodeURIComponent(sessionId)}&from_offset=${fromOffset}`),
+      apiPath(`attach?${query}`),
       { signal }
     );
     if (!response.ok) {

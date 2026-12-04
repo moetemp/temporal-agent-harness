@@ -12,10 +12,9 @@ import contextlib
 from collections.abc import AsyncIterator, Callable
 from typing import Any, TypeVar
 
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter
 
 from temporalio.client import Client, WithStartWorkflowOperation, WorkflowUpdateFailedError
-from temporalio.contrib.workflow_streams import WorkflowStreamClient
 
 from temporalio.common import WorkflowIDConflictPolicy
 
@@ -40,6 +39,9 @@ from temporal_agent_kit.agent_protocol import (
     ToolApprovalResult,
     AgentMessageReply,
 )
+from temporal_agent_kit.event_stream import EventStreamClient
+from temporal_agent_kit.stream_backend import StreamReader
+from temporal_agent_kit.stream_context import RecordedCursor, StreamCursor
 from temporal_agent_kit.stream_merge import (
     DEFAULT_STALL_GRACE_SECONDS,
     merge_stream,
@@ -138,7 +140,10 @@ AgentStreamOutput = AgentEvent | AgentTurnError | AgentTurnTimeout
 # per-stream offset and NOT a merged display ordinal: it advances only on ROOT events, so every event
 # within one subagent turn carries the same value (the cursor as of that turn's dispatch). See
 # ``stream_merge.merge.MergedItem``.
-OnItemCallback = Callable[[AgentStreamOutput, int], T]
+OnItemCallback = Callable[[AgentStreamOutput, StreamCursor | None], T]
+OnRecordCallback = Callable[
+    [AgentStreamOutput, StreamCursor | None, int | str | None], T
+]
 
 
 # ---------------------------------------------------------------------------
@@ -475,6 +480,25 @@ class AgentClient:
             JoinedTurnError: The message was accepted, but it joined an open turn — it is
                 running, and there is no per-turn stream for it (see the precondition above).
         """
+        return await self._send_message_records(
+            msg_type,
+            payload,
+            on_record=lambda event, cursor, _: on_item(event, cursor),
+            timeout=timeout,
+            subagent_stall_grace_seconds=subagent_stall_grace_seconds,
+            update_id=update_id,
+        )
+
+    async def _send_message_records(
+        self,
+        msg_type: str,
+        payload: dict[str, Any],
+        *,
+        on_record: OnRecordCallback[T],
+        timeout: float | None = DEFAULT_TURN_TIMEOUT,
+        subagent_stall_grace_seconds: float = DEFAULT_STALL_GRACE_SECONDS,
+        update_id: str | None = None,
+    ) -> AsyncIterator[T]:
         reply = await self._submit_message(msg_type, payload, update_id=update_id)
         if reply.disposition is MessageDisposition.JOINED:
             raise JoinedTurnError(
@@ -485,7 +509,7 @@ class AgentClient:
             )
         return self._merged_turn(
             reply,
-            on_item=on_item,
+            on_record=on_record,
             timeout=timeout,
             stall_grace_seconds=subagent_stall_grace_seconds,
         )
@@ -494,7 +518,7 @@ class AgentClient:
         self,
         reply: AgentMessageReply,
         *,
-        on_item: OnItemCallback[T],
+        on_record: OnRecordCallback[T],
         timeout: float | None,
         stall_grace_seconds: float,
     ) -> AsyncIterator[T]:
@@ -528,12 +552,13 @@ class AgentClient:
             should_stop=should_stop,
             stall_grace_seconds=stall_grace_seconds,
         )
+        resume_offset = reply.accepted_offset
         try:
             async with contextlib.aclosing(merged), asyncio.timeout(timeout):
                 # ``resume_offset`` is the merge's ROOT-stream resume cursor; for a single
                 # send_message turn it isn't used to resume (the chat path reattaches via ``attach``),
                 # but we pass it through uniformly so the consumer's bookkeeping stays consistent.
-                async for ev, resume_offset in merged:
+                async for ev, resume_offset, event_offset in merged:
                     # Match on OUR MESSAGE, not our turn: a ``MidTurn.ACCEPT`` message can join
                     # the turn we opened, and its failure is not ours to raise. ``message_id`` is
                     # a globally-unique uuid, so it alone identifies our message's terminal error
@@ -545,31 +570,36 @@ class AgentClient:
                         # Surface OUR message's error as the caller's failure signal in place of
                         # the raw event (the merge already streamed the subtree; turn_end still
                         # follows as the real terminal).
-                        yield on_item(
+                        yield on_record(
                             AgentTurnError(ev.event.message or "agent turn failed"),
                             resume_offset,
+                            event_offset,
                         )
                     else:
-                        yield on_item(ev, resume_offset)
+                        yield on_record(ev, resume_offset, event_offset)
         except TimeoutError:
-            yield on_item(
-                AgentTurnTimeout(f"turn {reply.turn_number} did not complete within {timeout}s"),
-                -1,
+            yield on_record(
+                AgentTurnTimeout(
+                    f"turn {reply.turn_number} did not complete within {timeout}s"
+                ),
+                resume_offset,
+                None,
             )
 
     async def attach(
         self,
         *,
         on_item: OnItemCallback[T],
-        from_offset: int = 0,
+        from_offset: StreamCursor | None = None,
         subagent_stall_grace_seconds: float = DEFAULT_STALL_GRACE_SECONDS,
     ) -> AsyncIterator[T]:
         """Reattach to a session and stream it as ONE merged logical stream, then tail live.
 
-        ``from_offset`` controls where the merge starts (and ANY offset is valid — see below):
+        Use None or a previously returned resume cursor for ``from_offset``.
+        Pass opaque cursors unchanged.
 
-        * **0 (default)** — full replay from the beginning, for a blank-slate consumer (a freshly
-          loaded tab) that has no prior state. Replays past events deterministically (mount-order
+        * **None (default)** starts a full replay for a freshly
+          loaded tab. Replays past events deterministically (mount-order
           interleaving), then follows live until the agent is idle.
         * **any prior resume offset** — resume: stream from exactly that ROOT offset onward, so
           already-seen events are not re-sent. The one consequence of resuming *inside* a subagent's
@@ -607,15 +637,36 @@ class AgentClient:
         the last participant of a turn finishes, so it is a true quiescence signal — which is
         what lets a caller safely disconnect instead of holding the stream open forever.
         """
-        stream = WorkflowStreamClient.create(self._temporal, self._workflow_id)
+        stream = await EventStreamClient(self._temporal, self._workflow_id).reader()
+        from_offset = TypeAdapter(RecordedCursor).validate_python(from_offset)
+        return await self._attach_records(
+            stream,
+            from_offset,
+            lambda event, cursor, _: on_item(event, cursor),
+            subagent_stall_grace_seconds,
+        )
+
+    async def _attach_records(
+        self,
+        stream: StreamReader,
+        from_offset: StreamCursor | None,
+        on_record: OnRecordCallback[T],
+        subagent_stall_grace_seconds: float = DEFAULT_STALL_GRACE_SECONDS,
+    ) -> AsyncIterator[T]:
         status = await self.get_status()
+        stream.validate_cursor(from_offset)
         head = await stream.get_offset()
         # Already caught up (no events past from_offset) and the agent is idle — nothing to stream.
-        if head <= from_offset and not status.turn_active and not status.pending_turns:
+        if (
+            not status.turn_active
+            and not status.pending_turns
+            and await stream.is_caught_up(from_offset, head)
+        ):
             return self._empty()
         return self._merged_attach(
-            on_item=on_item,
+            on_record=on_record,
             from_offset=from_offset,
+            reader=stream,
             stop_at_root_offset=head,
             stall_grace_seconds=subagent_stall_grace_seconds,
         )
@@ -628,9 +679,10 @@ class AgentClient:
     async def _merged_attach(
         self,
         *,
-        on_item: OnItemCallback[T],
-        from_offset: int,
-        stop_at_root_offset: int,
+        on_record: OnRecordCallback[T],
+        from_offset: StreamCursor | None,
+        reader: StreamReader,
+        stop_at_root_offset: StreamCursor | None,
         stall_grace_seconds: float,
     ) -> AsyncIterator[T]:
         """Phase 2 of :meth:`attach`: drive the merge from ``from_offset`` to the next idle point.
@@ -668,7 +720,7 @@ class AgentClient:
             if ev.event.type != AgentEventType.TURN_END and not registration_snapshot:
                 return False
             highest_completed_turn = max(highest_completed_turn, ev.turn_number)
-            if cursor.head_offset + 1 < stop_at_root_offset:
+            if not await reader.is_caught_up(cursor.resume_cursor, stop_at_root_offset):
                 return False
             try:
                 status = await self.get_status()
@@ -684,11 +736,12 @@ class AgentClient:
             client=self._temporal,
             root_workflow_id=root_id,
             root_from_offset=from_offset,
+            root_reader=reader,
             skip_until_turn_id=None,
             select=select_replay,
             should_stop=should_stop,
             stall_grace_seconds=stall_grace_seconds,
         )
         async with contextlib.aclosing(merged):
-            async for ev, resume_offset in merged:
-                yield on_item(ev, resume_offset)
+            async for ev, resume_offset, event_offset in merged:
+                yield on_record(ev, resume_offset, event_offset)

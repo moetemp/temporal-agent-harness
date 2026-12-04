@@ -19,9 +19,9 @@ export type CloseReason = Protocol.CloseReason;
 export interface AgentEventMetadata extends Omit<Protocol.AgentEvent, "event"> {
   /** The root-stream position to resume from: pass it back as `from_offset`. Several
    *  subagent frames can share one, so it is a cursor, not an identity. */
-  resume_offset: number;
+  resume_offset: string;
   /** The event's own offset in its agent's log, when the server reports one. */
-  event_offset?: number;
+  event_offset?: number | string;
   /** Present, and true, when the event was already durable as the stream opened. */
   replay?: true;
 }
@@ -92,7 +92,7 @@ export interface JsonPatchOp {
 export interface ClientSideStreamErrorEvent {
   kind: "timeout" | "agent";
   message: string;
-  resume_offset: number;
+  resume_offset: string;
 }
 
 export type AgentSseEventMap = { [TType in AgentEventType]: AgentEventData<TType> } & {

@@ -50,7 +50,7 @@ export interface MessageAccepted {
   /** `opened` a new turn, `joined` the running one, or `queued` behind it. */
   disposition: 'opened' | 'joined' | 'queued';
   /** Stream offset captured at acceptance: where to start reading to catch this dispatch. */
-  accepted_offset: number;
+  accepted_offset: string | null;
 }
 
 export interface AgentStatus {
@@ -182,11 +182,11 @@ export class HarnessClient {
   /** Attach to the session's event stream from `fromOffset`. */
   async *attach(
     sessionId: string,
-    fromOffset: number,
+    fromOffset: string | null,
   ): AsyncGenerator<{ event: string; data: Record<string, unknown> }> {
     const url = new URL('/api/attach', this.baseUrl);
     url.searchParams.set('session_id', sessionId);
-    url.searchParams.set('from_offset', String(fromOffset));
+    if (fromOffset) url.searchParams.set('from_offset', fromOffset);
 
     const response = await fetch(url, { headers: { accept: 'text/event-stream' } });
     if (!response.ok || !response.body) throw new Error(`attach ${sessionId} -> ${response.status}`);

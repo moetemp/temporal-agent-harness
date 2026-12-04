@@ -27,7 +27,7 @@ export interface SessionInspection {
   error: string | null;
   rootAgentId: string | null;
   /** The last frame's resume offset: where a re-attach picks up. */
-  lastOffset: number;
+  lastOffset: string | null;
   frames: number;
   pendingSends: number;
   waitingApprovals: number;
@@ -74,7 +74,7 @@ export function inspectSession(session: InspectableSession | InspectableCore): S
     connection: state.connection,
     error: state.error?.message ?? null,
     rootAgentId: state.rootAgentId,
-    lastOffset: state.frames.at(-1)?.data.resume_offset ?? 0,
+    lastOffset: state.frames.at(-1)?.data.resume_offset ?? null,
     frames: state.frames.length,
     pendingSends: state.pending.length,
     waitingApprovals: approvals.length,

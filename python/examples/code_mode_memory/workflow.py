@@ -28,7 +28,6 @@ from pathlib import PurePosixPath
 
 from pydantic import BaseModel, Field
 from temporalio import workflow
-from temporalio.contrib.workflow_streams import WorkflowStream
 from temporalio.workflow import ActivityConfig
 
 with workflow.unsafe.imports_passed_through():
@@ -36,6 +35,7 @@ with workflow.unsafe.imports_passed_through():
     from google.genai._interactions.types.function_result_step_param import (
         FunctionResultStepParam,
     )
+    from temporal_agent_kit.workflow_streams import WorkflowStreams
     from temporal_agent_kit.ai_sdks.google_genai_plugin import (
         InteractionConversation,
         function_param,
@@ -127,7 +127,7 @@ class CodeModeMemoryAgentWorkflow:
     def __init__(self, config: AgentConfig, data: MemoryConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=WorkflowStream(),
+            stream=WorkflowStreams(),
             # Every file operation is a tool call; approving each one would be a click per read.
             approval_policy_default=ToolApprovalPolicy.dangerously_skip_all(),
         )

@@ -239,7 +239,7 @@ export function jsonReplyScenarios(): Record<string, MockScenario> {
       frame("message_accepted", { type: "message_accepted", ...parent(0.5), handler: "clean", payload: { text: "Ask the cleaner subagent." }, disposition: "opened" }),
       frame("turn_started", { type: "turn_started", ...parent(0.1) }),
       frame("subagent_started", { type: "subagent_started", ...parent(0.1), subagent_id: subagentId, agent_key: "cleaner", workflow_id: subagentWf }),
-      frame("subagent_message_sent", { type: "subagent_message_sent", ...parent(0.1), subagent_id: subagentId, agent_key: "cleaner", workflow_id: subagentWf, handler: "clean", subagent_turn: 1, from_offset: 0 }),
+      frame("subagent_message_sent", { type: "subagent_message_sent", ...parent(0.1), subagent_id: subagentId, agent_key: "cleaner", workflow_id: subagentWf, handler: "clean", subagent_turn: 1, from_offset: null }),
       frame("message_accepted", { type: "message_accepted", ...child(), handler: "clean", payload: { text: "Clean these rows." }, disposition: "opened" }),
       frame("turn_started", { type: "turn_started", ...child() }),
       frame("reply_delta", { type: "reply_delta", ...child(), text: pretty(result) }),

@@ -13,6 +13,9 @@ import {
   TURN_EVENTS_TOPIC,
   type AgentEvent,
   type AgentMessageReply,
+  workflowCursor,
+  workflowOffset,
+  RunSubagentTurnInputSchema,
   type RunSubagentTurnInput,
   type SubagentTurnResult,
 } from "@temporalio/agent-kit/agent-protocol";
@@ -45,7 +48,7 @@ async function submit(client: Client, req: RunSubagentTurnInput): Promise<TurnPr
       turn_id: reply.turn_id,
       turn_number: reply.turn_number,
       message_id: reply.message_id,
-      consumed_offset: req.from_offset,
+      consumed_offset: workflowOffset(req.from_offset),
     };
   } catch (e) {
     if (e instanceof WorkflowUpdateFailedError) {
@@ -72,7 +75,8 @@ async function submit(client: Client, req: RunSubagentTurnInput): Promise<TurnPr
   }
 }
 
-export async function runSubagentTurn(req: RunSubagentTurnInput): Promise<SubagentTurnResult> {
+export async function runSubagentTurn(input: unknown): Promise<SubagentTurnResult> {
+  const req = RunSubagentTurnInputSchema.parse(input);
   const ctx = Context.current();
   const client = ctx.client;
   // A cancellation (from a heartbeat or worker shutdown) ends every wait below and is rethrown.
@@ -138,6 +142,6 @@ export async function runSubagentTurn(req: RunSubagentTurnInput): Promise<Subage
     output,
     turn_id: progress.turn_id,
     turn_number: progress.turn_number,
-    consumed_offset: progress.consumed_offset,
+    consumed_offset: workflowCursor(progress.consumed_offset),
   };
 }

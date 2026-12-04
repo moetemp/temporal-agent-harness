@@ -34,10 +34,10 @@ from temporalio.client import (
     WorkflowUpdateFailedError,
 )
 from temporalio.contrib.pydantic import pydantic_data_converter
-from temporalio.contrib.workflow_streams import WorkflowStream
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import UnsandboxedWorkflowRunner, Worker
 
+from temporal_agent_kit.workflow_streams import WorkflowStreams
 from temporal_agent_kit import AgentWorkflowRunner, agent
 from temporal_agent_kit.agent_protocol import (
     AGENT_INTERFACE_QUERY,
@@ -76,7 +76,7 @@ from temporal_agent_kit.agent_workflow import (
     AgentInitData,
     agent_init_data,
 )
-from temporal_agent_kit.stream_context import TurnStreamContext
+from temporal_agent_kit.stream_context import TurnStreamContext, WorkflowStreamsLocation
 
 
 def _ctx(tool_name: str, **kwargs) -> AutoApprovalContext:
@@ -155,7 +155,6 @@ class TypedProbeAgent:
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=WorkflowStream(),
             approval_policy_default=ToolApprovalPolicy.dangerously_skip_all(),
         )
         self._seen: list[str] = []
@@ -192,7 +191,7 @@ class NoEvaluatorProbeAgent:
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=WorkflowStream(),
+            stream=WorkflowStreams(),
             approval_policy_default=ToolApprovalPolicy.allow_tools(["get_order"]),
         )
         self._seen: list[str] = []
@@ -225,7 +224,7 @@ class MidTurnProbeAgent:
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=WorkflowStream(),
+            stream=WorkflowStreams(),
             approval_policy_default=ToolApprovalPolicy.dangerously_skip_all(),
         )
         self._released: set[str] = set()
@@ -285,7 +284,7 @@ class LifecycleProbeAgent:
     def __init__(self, config: AgentConfig, data: TripData | None = None) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=WorkflowStream(),
+            stream=WorkflowStreams(),
             approval_policy_default=ToolApprovalPolicy.dangerously_skip_all(),
         )
         self._data = data
@@ -886,22 +885,10 @@ def test_a_tool_call_closed_after_eviction_unwinds_quietly():
     call.close()  # closed from this one; raises if the unwind does anything but exit
 
 
-def test_stream_and_approval_policy_default_are_required():
-    """``stream`` and ``approval_policy_default`` are required keyword-only constructor
-    args, so omitting either is a call-site TypeError — no runtime ``build()`` check to
-    forget. The author must make a deliberate safe-by-default approval choice."""
-    stream = MagicMock()
-    stream.topic.return_value = MagicMock()
-    with pytest.raises(TypeError):
-        AgentWorkflowRunner(  # type: ignore[call-arg]  — missing stream
-            AgentConfig(),
-            approval_policy_default=ToolApprovalPolicy.dangerously_skip_all(),
-        )
-    with pytest.raises(TypeError):
-        AgentWorkflowRunner(  # type: ignore[call-arg]  — missing approval_policy_default
-            AgentConfig(),
-            stream=stream,
-        )
+def test_approval_policy_default_is_required():
+    """The author must select an approval policy before the runner starts."""
+    with pytest.raises(TypeError, match="approval_policy_default"):
+        AgentWorkflowRunner(AgentConfig())  # type: ignore[call-arg]
 
 
 def test_approval_policy_resolves_config_over_agent_default(offline_build_policy):
@@ -1542,7 +1529,9 @@ def offline_build(monkeypatch):
     monkeypatch.setattr(aw.workflow, "uuid4", lambda: uuid.uuid4())
 
     def build(config: AgentConfig):
-        stream = MagicMock()
+        stream = MagicMock(
+            location=WorkflowStreamsLocation(transport="workflow_streams")
+        )
         stream.topic.return_value = MagicMock()
         return AgentWorkflowRunner(
             config,
@@ -1571,7 +1560,9 @@ def offline_build_policy(monkeypatch):
         auto_mode_evaluator=None,
         auto_approval_criteria=None,
     ):
-        stream = MagicMock()
+        stream = MagicMock(
+            location=WorkflowStreamsLocation(transport="workflow_streams")
+        )
         stream.topic.return_value = MagicMock()
         return AgentWorkflowRunner(
             config,

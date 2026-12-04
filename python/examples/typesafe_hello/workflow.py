@@ -1,9 +1,9 @@
 from temporalio import workflow
-from temporalio.contrib.workflow_streams import WorkflowStream
 
 with workflow.unsafe.imports_passed_through():
     from pydantic import BaseModel
     from typesafe_sdk import Choice, SystemOneResponse
+    from temporal_agent_kit.workflow_streams import WorkflowStreams
     from temporal_agent_kit.ai_sdks.typesafe import KitTypeSafe
     from temporal_agent_kit import agent
     from temporal_agent_kit.agent_protocol import AgentConfig, ToolApprovalPolicy
@@ -27,7 +27,7 @@ class Classified(BaseModel):
 class TypeSafeHelloAgent:
     @agent.init
     def __init__(self, config: AgentConfig) -> None:
-        self._runner = AgentWorkflowRunner(config, stream=WorkflowStream(),
+        self._runner = AgentWorkflowRunner(config, stream=WorkflowStreams(),
             approval_policy_default=ToolApprovalPolicy.dangerously_skip_all())
         self._typesafe = KitTypeSafe(runner=self._runner)
 

@@ -63,7 +63,7 @@ const reply: AgentMessageReply = {
   turn_id: "P-t1",
   message_id: "m1",
   disposition: "opened",
-  accepted_offset: 0,
+  accepted_offset: null,
 };
 
 /** A client whose calls cannot be aborted, recording each abort signal it is handed. */

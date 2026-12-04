@@ -113,7 +113,7 @@ class TicTacToeAgentWorkflow:
 
     @agent.init
     def __init__(self, config: AgentConfig) -> None:
-        self._runner = AgentWorkflowRunner(config, stream=WorkflowStream(), ...)
+        self._runner = AgentWorkflowRunner(config, stream=WorkflowStreams(), ...)
 
     @agent.accepts(mid_turn=MidTurn.ENQUEUE)
     async def new_game(self, message: NewGame) -> TextReply:

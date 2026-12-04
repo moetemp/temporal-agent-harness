@@ -18,8 +18,8 @@ Public entry points:
 A minimal agent, with a safe inline tool and a model-free handler:
 
 ```python
-from temporalio.contrib.workflow_streams import WorkflowStream
 
+from temporal_agent_kit.workflow_streams import WorkflowStreams
 from temporal_agent_kit import agent
 from temporal_agent_kit.agent_protocol import AgentConfig, TextMessage, TextReply, ToolApprovalPolicy
 from temporal_agent_kit.agent_workflow import AgentWorkflowRunner
@@ -36,7 +36,7 @@ class HelloAgentWorkflow:
     @agent.init
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
-            config, stream=WorkflowStream(),
+            config, stream=WorkflowStreams(),
             approval_policy_default=ToolApprovalPolicy.allow_inherently_safe(),
         )
 

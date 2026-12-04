@@ -1,8 +1,8 @@
 import type * as Protocol from "../../../../../packages/client/src/protocol";
 
 export type UnixEpochSeconds = number;
-export type ResumeOffset = number;
-export type StreamOffset = ResumeOffset;
+export type ResumeOffset = string;
+export type StreamOffset = ResumeOffset | null;
 
 /**
  * One event's own offset in the log of the agent that published it. With the
@@ -17,7 +17,7 @@ export type StreamOffset = ResumeOffset;
  * fixtures and from any server predating the field, which is why it is optional
  * on the envelope and every reader has to cope with it missing.
  */
-export type EventOffset = number;
+export type EventOffset = number | string;
 
 /** An event the server synthesized, which therefore has no `event_offset`. */
 export const SYNTHESIZED: EventOffset = -1;

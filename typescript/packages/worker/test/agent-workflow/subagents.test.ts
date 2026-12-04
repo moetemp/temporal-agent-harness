@@ -30,7 +30,7 @@ describe("subagents", () => {
       subagent_id: startedEv.subagent_id,
       handler: "echo",
       subagent_turn: 1,
-      from_offset: 0,
+      from_offset: null,
     });
     assertMatch(one(events, "subagent_reply_received"), {
       workflow_id: startedEv.workflow_id,

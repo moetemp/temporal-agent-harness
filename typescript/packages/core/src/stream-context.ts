@@ -4,6 +4,7 @@
 import { z } from "zod";
 
 export const TurnStreamContextSchema = z.object({
+  stream_location: z.object({ transport: z.literal("workflow_streams") }).optional(),
   turn_id: z.string(),
   turn_number: z.number().int(),
   message_id: z.string().nullable().default(null),

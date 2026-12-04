@@ -19,6 +19,7 @@ import {
   type AgentConfigInput,
   type AgentEvent,
   type AgentMessageReply,
+  workflowOffset,
   type AgentStatus,
   type CallbackResultAck,
   type ToolApprovalResult,
@@ -264,7 +265,7 @@ export class AgentClient<A = unknown> {
     const merged = mergeStream({
       client: this.temporal,
       rootWorkflowId: this.workflowId,
-      rootFromOffset: reply.accepted_offset,
+      rootFromOffset: workflowOffset(reply.accepted_offset),
       skipUntilTurnId: reply.turn_id,
       select: selectLive,
       shouldStop: async (cursor: Cursor, ev: AgentEvent) =>

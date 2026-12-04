@@ -157,7 +157,7 @@ export class AgentSessionCore<A extends AgentSchema = UntypedAgent> {
   readonly #flushListeners = new Set<(flush: SessionFlush<A>) => void>();
   #buffer: AgentSseFrame[] = [];
   #flushScheduled = false;
-  #resumeOffset = 0;
+  #resumeOffset = "";
   #observed = false;
   #run: AbortController | null = null;
   readonly #shareAcrossTabs: boolean;
@@ -481,7 +481,7 @@ export class AgentSessionCore<A extends AgentSchema = UntypedAgent> {
       this.#frameTimes = this.#frameTimes.slice(this.#frameHead);
       this.#frameHead = 0;
     }
-    this.#resumeOffset = Math.max(this.#resumeOffset, frame.data.resume_offset);
+    this.#resumeOffset = frame.data.resume_offset ?? this.#resumeOffset;
     this.#buffer.push(frame);
     this.#projection.apply(frame);
     this.#scheduleFlush();
@@ -665,7 +665,7 @@ export class AgentSessionCore<A extends AgentSchema = UntypedAgent> {
  *  reports one, else by its content, which is unique to it in practice. */
 export function frameKey(frame: AgentSseFrame): string {
   const data = frame.data as unknown as Record<string, unknown>;
-  if (typeof data.event_offset === "number" && data.event_offset >= 0 && "agent_id" in data) {
+  if (data.event_offset != null && data.event_offset !== -1 && "agent_id" in data) {
     return `${String(data.agent_id)}|${data.event_offset}`;
   }
   const { resume_offset: _resume, event_offset: _event, ...identity } = data;

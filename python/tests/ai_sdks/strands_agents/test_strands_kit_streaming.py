@@ -24,10 +24,11 @@ from strands.sandbox.not_a_sandbox_local_environment import NotASandboxLocalEnvi
 from strands.types.streaming import StreamEvent
 from temporalio import workflow
 from temporalio.client import WorkflowHandle
-from temporalio.contrib.workflow_streams import WorkflowStream, WorkflowStreamClient
+from temporalio.contrib.workflow_streams import WorkflowStreamClient
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Worker
 
+from temporal_agent_kit.workflow_streams import WorkflowStreams
 from temporal_agent_kit.ai_sdks.strands_agents import (
     StrandsPlugin,
     TemporalMCPClient,
@@ -81,7 +82,7 @@ async def convert_to_celsius(fahrenheit: float) -> float:
 
 
 def _start(
-    config: AgentConfig, stream: WorkflowStream, **agent_kwargs: Any
+    config: AgentConfig, stream: WorkflowStreams, **agent_kwargs: Any
 ) -> tuple[AgentWorkflowRunner, Any]:
     runner = AgentWorkflowRunner(
         config,
@@ -108,8 +109,8 @@ def _start(
 class StrandsHarnessTestAgent:
     @agent.init
     def __init__(self, config: AgentConfig) -> None:
-        # WorkflowStream must be built in the @workflow.init method itself.
-        self._runner, self._agent = _start(config, WorkflowStream())
+        # WorkflowStreams must be built in the @workflow.init method itself.
+        self._runner, self._agent = _start(config, WorkflowStreams())
 
     @agent.accepts
     async def ask(self, message: TextMessage) -> TextReply:
@@ -132,7 +133,7 @@ class StrandsInterruptingHookTestAgent:
     @agent.init
     def __init__(self, config: AgentConfig) -> None:
         self._runner, self._agent = _start(
-            config, WorkflowStream(), hooks=[_ConfirmEveryToolCall()]
+            config, WorkflowStreams(), hooks=[_ConfirmEveryToolCall()]
         )
 
     @agent.accepts
@@ -157,7 +158,7 @@ class StrandsSteeringTestAgent:
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=WorkflowStream(),
+            stream=WorkflowStreams(),
             approval_policy_default=ToolApprovalPolicy.dangerously_skip_all(),
         )
         self._agent = kit_strands_agent(
@@ -202,7 +203,7 @@ class StrandsMCPApprovalTestAgent:
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=WorkflowStream(),
+            stream=WorkflowStreams(),
             approval_policy_default=ToolApprovalPolicy.always_require_human_approval(),
         )
         self._agent = kit_strands_agent(

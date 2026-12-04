@@ -10,7 +10,6 @@ Kept in its own module because the workflow sandbox re-imports a workflow's defi
 
 from pydantic import BaseModel, JsonValue
 from temporalio import workflow
-from temporalio.contrib.workflow_streams import WorkflowStream
 
 with workflow.unsafe.imports_passed_through():
     from examples.code_mode_memory.local_disk import (
@@ -20,6 +19,7 @@ with workflow.unsafe.imports_passed_through():
         SkillsDisk,
     )
     from examples.code_mode_memory.workflow import MemoryConfig, read_memory_index
+    from temporal_agent_kit.workflow_streams import WorkflowStreams
     from temporal_agent_kit import agent
     from temporal_agent_kit.agent_protocol import (
         AgentConfig,
@@ -48,7 +48,7 @@ class CodeModeMemoryE2EParentWorkflow:
     def __init__(self, config: AgentConfig, data: MemoryConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=WorkflowStream(),
+            stream=WorkflowStreams(),
             approval_policy_default=ToolApprovalPolicy.dangerously_skip_all(),
         )
         self._memory = self.memory.bind(LocalDiskConfig(directory=data.memory_dir))

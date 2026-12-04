@@ -39,6 +39,7 @@ py_library(
     ],
     deps = [
         ":__init__",
+        ":workflow_streams",
         "//python/temporal_agent_kit/ai_sdks:__init__",
         "//python/temporal_agent_kit/ai_sdks:pydantic_ai",
         "//python/temporal_agent_kit/ai_sdks:typesafe",
@@ -107,6 +108,9 @@ py_library(
     imports = [".."],
     visibility = ["//:__subpackages__"],
     deps = [
+        ":event_stream",
+        ":stream_backend",
+        ":stream_context",
         "//python/temporal_agent_kit/agent_protocol:__init__",
         "//python/temporal_agent_kit/stream_merge:__init__",
         "//python/temporal_agent_kit/stream_merge:cursor",
@@ -136,8 +140,11 @@ py_library(
     imports = [".."],
     visibility = ["//:__subpackages__"],
     deps = [
+        ":event_stream",
         ":steering",
+        ":stream_backend",
         ":stream_context",
+        ":workflow_streams",
         "//python/temporal_agent_kit/agent_protocol:__init__",
         "//python/temporal_agent_kit/state:__init__",
         "//python/temporal_agent_kit/state:decl",
@@ -171,6 +178,8 @@ py_library(
     deps = [
         ":agent_client",
         ":agent_workflow",
+        ":event_stream",
+        ":stream_context",
         "//python/temporal_agent_kit/agent_protocol:__init__",
         "@pypi//pydantic",
         "@pypi//temporalio",
@@ -186,6 +195,58 @@ py_library(
         ":agent_workflow",
         "//python/temporal_agent_kit/agent_protocol:__init__",
         "@pypi//pydantic",
+        "@pypi//temporalio",
+    ],
+)
+
+py_library(
+    name = "event_stream",
+    srcs = ["event_stream.py"],
+    imports = [".."],
+    visibility = ["//python:__subpackages__"],
+    deps = [
+        ":stream_backend",
+        ":stream_context",
+        ":streams",
+        "//python/temporal_agent_kit/agent_protocol:__init__",
+        "@pypi//pydantic",
+        "@pypi//temporalio",
+    ],
+)
+
+py_library(
+    name = "stream_backend",
+    srcs = ["stream_backend.py"],
+    imports = [".."],
+    visibility = ["//python:__subpackages__"],
+    deps = [
+        ":stream_context",
+        "//python/temporal_agent_kit/agent_protocol:__init__",
+    ],
+)
+
+py_library(
+    name = "streams",
+    srcs = ["streams.py"],
+    imports = [".."],
+    visibility = ["//python:__subpackages__"],
+    deps = [
+        ":stream_backend",
+        ":stream_context",
+        "//python/temporal_agent_kit/agent_protocol:__init__",
+        "@pypi//temporalio",
+    ],
+)
+
+py_library(
+    name = "workflow_streams",
+    srcs = ["workflow_streams.py"],
+    imports = [".."],
+    visibility = ["//python:__subpackages__"],
+    deps = [
+        ":stream_backend",
+        ":stream_context",
+        "//python/temporal_agent_kit/agent_protocol:__init__",
         "@pypi//temporalio",
     ],
 )

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from temporal_agent_kit.stream_context import StreamCursor
 from temporal_agent_kit.agent_protocol import (
     AgentEvent,
     AgentEventType,
@@ -43,7 +44,7 @@ class MountChild:
     """
 
     workflow_id: str
-    from_offset: int
+    from_offset: StreamCursor | None
     subagent_id: str
 
 

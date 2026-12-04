@@ -18,6 +18,21 @@ import type {
 import { runSubagentTurn } from "../../src/subagent-activities.ts";
 import { rejection } from "./helpers.ts";
 
+const req: RunSubagentTurnInput = {
+  child_workflow_id: "child-wf",
+  type: "ask",
+  payload: {},
+  from_offset: null,
+  handle: "aaaaaa-bbbbbb",
+  agent_key: "sample",
+  parent_stream_context: {
+    turn_id: "parent-turn-1",
+    turn_number: 1,
+    message_id: null,
+    agent_id: "aaaaaa",
+  },
+};
+
 describe("run_subagent_turn reads only its own reply from a shared child turn", () => {
   afterEach(() => {
     mock.restoreAll();
@@ -42,20 +57,6 @@ describe("run_subagent_turn reads only its own reply from a shared child turn", 
           },
         }) as unknown as WorkflowStreamClient,
     );
-    const req: RunSubagentTurnInput = {
-      child_workflow_id: "child-wf",
-      type: "ask",
-      payload: {},
-      from_offset: 0,
-      handle: "aaaaaa-bbbbbb",
-      agent_key: "sample",
-      parent_stream_context: {
-        turn_id: "parent-turn-1",
-        turn_number: 1,
-        message_id: null,
-        agent_id: "aaaaaa",
-      },
-    };
     const progress = {
       sent: true,
       turn_id: "child-turn-4",
@@ -123,12 +124,6 @@ describe("run_subagent_turn reads only its own reply from a shared child turn", 
         withAbortSignal: (_signal: AbortSignal, fn: () => unknown) => fn(),
         workflow: { getHandle: () => ({ executeUpdate: () => Promise.reject(failure) }) },
       } as unknown as Client;
-      const req = {
-        child_workflow_id: "child-wf",
-        type: "ask",
-        payload: {},
-        from_offset: 0,
-      } as unknown as RunSubagentTurnInput;
       const err = await rejection(
         new MockActivityEnvironment({}, { client }).run(runSubagentTurn, req),
       );
@@ -142,20 +137,6 @@ describe("run_subagent_turn sends idempotently and stops on cancellation", () =>
   afterEach(() => {
     mock.restoreAll();
   });
-  const req: RunSubagentTurnInput = {
-    child_workflow_id: "child-wf",
-    type: "ask",
-    payload: {},
-    from_offset: 0,
-    handle: "aaaaaa-bbbbbb",
-    agent_key: "sample",
-    parent_stream_context: {
-      turn_id: "parent-turn-1",
-      turn_number: 1,
-      message_id: null,
-      agent_id: "aaaaaa",
-    },
-  };
   const childEvent = (event: AgentStreamItem, messageId: string | null): AgentEvent => ({
     agent_id: "child",
     turn_id: "child-turn-4",
@@ -166,7 +147,7 @@ describe("run_subagent_turn sends idempotently and stops on cancellation", () =>
   });
 
   /** A child stream that yields `events` and then, like a live idle workflow, never answers. */
-  function childStream(events: AgentEvent[], closes: string[] = []) {
+  function childStream(events: AgentEvent[], closes: string[] = [], published: AgentEvent[] = []) {
     mock.method(
       WorkflowStreamClient,
       "create",
@@ -196,7 +177,7 @@ describe("run_subagent_turn sends idempotently and stops on cancellation", () =>
       "fromWithinActivity",
       () =>
         ({
-          topic: () => ({ publish: () => undefined }),
+          topic: () => ({ publish: (event: AgentEvent) => published.push(event) }),
           flush: async () => undefined,
           [Symbol.asyncDispose]: async () => undefined,
         }) as unknown as WorkflowStreamClient,
@@ -214,7 +195,7 @@ describe("run_subagent_turn sends idempotently and stops on cancellation", () =>
       turn_id: "child-turn-4",
       message_id: "ours",
       disposition: "opened",
-      accepted_offset: 0,
+      accepted_offset: null,
     };
     const client = {
       withAbortSignal: (_signal: AbortSignal, fn: () => unknown) => fn(),
@@ -239,6 +220,26 @@ describe("run_subagent_turn sends idempotently and stops on cancellation", () =>
       "subagent-turn:parent-run:7",
       "subagent-turn:parent-run:7",
     ]);
+  });
+
+  it("publishes a tagged child cursor when retrying a recorded integer input", async () => {
+    const published: AgentEvent[] = [];
+    childStream([
+      childEvent({ type: "message_handler_end", output: {} }, "ours"),
+      childEvent({ type: "turn_end" }, null),
+    ], [], published);
+    const client = {
+      workflow: { getHandle: () => ({ executeUpdate: async () => ({
+        turn_id: "child-turn-4", turn_number: 4, message_id: "ours",
+      }) }) },
+      withAbortSignal: (_signal: AbortSignal, fn: () => unknown) => fn(),
+    } as unknown as Client;
+    const env = new MockActivityEnvironment({}, { client });
+    await env.run(runSubagentTurn, { ...req, from_offset: 7 });
+    assert.equal(published.length, 1);
+    const event = published[0]!.event;
+    assert.ok(event.type === "subagent_message_sent");
+    assert.deepEqual(event.from_offset, { transport: "workflow_streams", from_offset: 7 });
   });
 
   it("a cancel while waiting on the child's stream stops polling and heartbeating and rethrows", async () => {

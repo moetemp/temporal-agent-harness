@@ -8,6 +8,30 @@ import { z } from "zod";
 
 import { pyRepr } from "../py-repr.ts";
 
+const cursor = z.discriminatedUnion("transport", [
+  z.object({ transport: z.literal("workflow_streams"), from_offset: z.number().int().nonnegative() }),
+  z.object({ transport: z.literal("streams"), after_offset: z.string().regex(/^(?:[0-9a-f]{2})+$/) }),
+]);
+export type StreamCursor = z.output<typeof cursor>;
+
+export function workflowCursor(offset: number): StreamCursor | null {
+  return offset === 0 ? null : { transport: "workflow_streams", from_offset: offset };
+}
+
+// Released Workflow Streams histories stored the inclusive position as a number.
+export const RecordedCursor = z.preprocess(
+  (value) => typeof value === "number" ? workflowCursor(value) : value,
+  cursor.nullable(),
+);
+
+export function workflowOffset(cursor: StreamCursor | null): number {
+  const position = RecordedCursor.parse(cursor);
+  if (position?.transport === "streams") {
+    throw new Error("Use the Python client to read agents that use Streams");
+  }
+  return position?.from_offset ?? 0;
+}
+
 export const SEND_AGENT_MESSAGE_UPDATE = "send_agent_message";
 export const TOOL_APPROVAL_UPDATE = "tool_approval";
 export const PROVIDE_CALLBACK_RESULT_UPDATE = "provide_callback_result";
@@ -376,7 +400,7 @@ export interface AgentMessageReply {
   turn_id: string;
   message_id: string;
   disposition: MessageDisposition;
-  accepted_offset: number;
+  accepted_offset: StreamCursor | null;
 }
 
 export const ToolApprovalDecisionSchema = z.object({

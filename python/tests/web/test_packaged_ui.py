@@ -1,13 +1,24 @@
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from temporalio.client import WorkflowExecutionStatus
 
+from temporal_agent_kit.agent_protocol import AgentEvent, ReplyDelta
+from temporal_agent_kit.stream_context import (
+    StreamsCursor,
+    StreamsLocation,
+    WorkflowStreamsCursor,
+    WorkflowStreamsLocation,
+)
 from temporal_agent_kit.ui import packaged_ui_dist
 from temporal_agent_kit.web import create_agent_kit_app
 from temporal_agent_kit.web.memory_registry_store import in_memory_registry_store
@@ -135,3 +146,87 @@ class _FakeTemporalClient:
 
     def get_workflow_handle(self, _workflow_id: str) -> _FakeWorkflowHandle:
         return self.handle
+
+
+@pytest.mark.parametrize(
+    ("token", "cursor", "location", "offset"),
+    [
+        (
+            "42",
+            WorkflowStreamsCursor(transport="workflow_streams", from_offset=42),
+            WorkflowStreamsLocation(transport="workflow_streams"),
+            41,
+        ),
+        (
+            "00ff",
+            StreamsCursor(transport="streams", after_offset="00ff"),
+            StreamsLocation(transport="streams", store="test", stream_id="events"),
+            "00ff",
+        ),
+    ],
+)
+def test_attach_preserves_backend_cursor(monkeypatch, token, cursor, location, offset):
+    reader = SimpleNamespace(location=location)
+    monkeypatch.setattr(
+        "temporal_agent_kit.event_stream.EventStreamClient.reader",
+        AsyncMock(return_value=reader),
+    )
+
+    async def attach(self, resolved, from_offset, on_record):
+        assert resolved is reader
+        assert from_offset == cursor
+
+        async def events():
+            yield on_record(
+                AgentEvent(
+                    agent_id="root",
+                    turn_id="turn",
+                    turn_number=1,
+                    timestamp=0,
+                    event=ReplyDelta(text="x"),
+                ),
+                from_offset,
+                offset,
+            )
+
+        return events()
+
+    monkeypatch.setattr(
+        "temporal_agent_kit.web.app.AgentClient._attach_records", attach
+    )
+    app = create_agent_kit_app(registry_store=in_memory_registry_store())
+    app.state.temporal = object()
+    client = TestClient(app)
+    response = client.get(
+        "/api/attach", params={"session_id": "agent", "from_offset": token}
+    )
+    assert response.status_code == 200
+    data = json.loads(response.text.split("data: ", 1)[1])
+    assert data["resume_offset"] == token
+    assert data["event_offset"] == offset
+    assert client.get(
+        "/api/attach", params={"session_id": "agent", "from_offset": "invalid!"}
+    ).status_code == 422
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_app_forwards_stream_configuration(monkeypatch, configured) -> None:
+    options = {}
+    config = object() if configured else None
+
+    async def connect(**kwargs):
+        options.update(kwargs)
+        return object()
+
+    monkeypatch.setattr("temporal_agent_kit.web.app.Client.connect", connect)
+    monkeypatch.setattr(
+        "temporal_agent_kit.web.app.ClientConfig.load_client_connect_config", lambda: {}
+    )
+    app = create_agent_kit_app(
+        registry_store=in_memory_registry_store(), stream_config=config
+    )
+    with TestClient(app):
+        if configured:
+            assert options["stream_config"] is config
+        else:
+            assert "stream_config" not in options

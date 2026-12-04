@@ -18,6 +18,8 @@ from temporalio.contrib.workflow_streams import PollInput
 from temporalio.exceptions import ApplicationError
 from temporalio.service import RPCError, RPCStatusCode
 
+from temporal_agent_kit.event_stream import stream_location
+from temporal_agent_kit.stream_context import StreamsCursor, WorkflowStreamsLocation
 from temporal_agent_kit.agent_client import (
     AgentClient,
     CallbackResultError,
@@ -231,12 +233,33 @@ class AgentServiceHandler:
             raise HandlerError(str(e), type=HandlerErrorType.BAD_REQUEST) from ApplicationError(
                 str(e), type=_MID_TURN_REJECTED, non_retryable=True
             )
+        accepted = (
+            f"Message {reply.message_id} was accepted for turn {reply.turn_number}."
+        )
+        try:
+            location, _ = await stream_location(
+                self._client, self._workflow_id(input.session_id)
+            )
+        except Exception as exc:
+            raise HandlerError(
+                f"{accepted} Could not discover its stream for Nexus polling.",
+                type=HandlerErrorType.UNAVAILABLE,
+            ) from exc
+        if not isinstance(location, WorkflowStreamsLocation) or isinstance(
+            reply.accepted_offset, StreamsCursor
+        ):
+            raise HandlerError(
+                f"{accepted} Nexus polling requires Workflow Streams.",
+                type=HandlerErrorType.BAD_REQUEST,
+            )
         return SendMessageOutput(
             turn_number=reply.turn_number,
             turn_id=reply.turn_id,
             message_id=reply.message_id,
             disposition=reply.disposition.value,
-            stream_head_offset=reply.accepted_offset,
+            stream_head_offset=(
+                reply.accepted_offset.from_offset if reply.accepted_offset else 0
+            ),
         )
 
     @sync_operation

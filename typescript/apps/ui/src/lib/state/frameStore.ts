@@ -23,7 +23,7 @@
  * refuses evicts and retries once, and failing again leaves the run's stored
  * prefix as it was for the caller to stop extending.
  */
-import type { AgentSseFrame, Session } from "$lib/api/types";
+import type { AgentSseFrame, ResumeOffset, Session } from "$lib/api/types";
 
 /** The shape of every record below. Bump it when that shape changes. */
 export const schemaVersion = 1;
@@ -39,8 +39,8 @@ const writerTouchMs = 60_000;
 export type RunRecord = {
   runKey: string;
   workflowId: string;
-  lastResumeOffset: number;
-  offsets: Record<string, number>;
+  lastResumeOffset: ResumeOffset;
+  offsets: Record<string, ResumeOffset>;
   count: number;
   lastAccess: number;
   version?: number;

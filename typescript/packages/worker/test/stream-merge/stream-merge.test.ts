@@ -44,7 +44,7 @@ const ms = (a: string, t: number, child: string, childTurn: number, fromOffset =
     ...sub(child),
     handler: "f",
     subagent_turn: childTurn,
-    from_offset: fromOffset,
+    from_offset: fromOffset ? { transport: "workflow_streams", from_offset: fromOffset } : null,
   });
 const rr = (a: string, t: number, child: string, childTurn: number) =>
   ev(a, t, {

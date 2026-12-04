@@ -158,3 +158,17 @@ describe("a workflow Temporal no longer has", () => {
     assert.equal(workflowGone(new Error("workflow not found")), false);
   });
 });
+
+
+describe("attach cursors", () => {
+  it.each([42, "streams:00ff"])("preserves %s in the request", async (cursor) => {
+    let query;
+    globalThis.fetch = async (url) => {
+      query = new URL(String(url), "http://localhost/").searchParams;
+      return new Response("", { status: 200 });
+    };
+    for await (const _ of new HttpAgentApi().attach("agent a", cursor)) {}
+    assert.equal(query.get("session_id"), "agent a");
+    assert.equal(query.get("from_offset"), String(cursor));
+  });
+});

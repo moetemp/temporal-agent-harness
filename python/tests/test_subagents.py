@@ -31,7 +31,7 @@ from temporal_agent_kit.subagent_activities import (
     SubagentActivities,
     _TurnProgress,
 )
-from temporal_agent_kit.stream_context import TurnStreamContext
+from temporal_agent_kit.stream_context import TurnStreamContext, WorkflowStreamsCursor
 
 
 # A minimal child agent for exercising the toolset generator. No @workflow.defn is needed —
@@ -129,7 +129,7 @@ def test_register_keys_by_handle_and_stores_workflow_id():
     assert inst.handle == "a3f9c2"
     assert inst.workflow_id == "sample-subagent-<uuid>"  # the real child id, hidden from the model
     assert inst.agent_key == "sample"
-    assert inst.last_consumed_offset == 0
+    assert inst.last_consumed_offset is None
     assert st.subagent("a3f9c2") is inst
     assert st.has_subagent("a3f9c2") and not st.has_subagent("nope")
 
@@ -380,6 +380,9 @@ class _FakeItem:
 
     def __init__(self, offset: int, data: AgentEvent) -> None:
         self.offset = offset
+        self.resume_cursor = WorkflowStreamsCursor(
+            transport="workflow_streams", from_offset=offset + 1
+        )
         self.data = data
 
 
@@ -425,7 +428,7 @@ def _consume(items: list[_FakeItem], monkeypatch):
     activities = SubagentActivities(client=None)  # the stream client is patched out
     monkeypatch.setattr(
         subagent_activities,
-        "WorkflowStreamClient",
+        "EventStreamClient",
         SimpleNamespace(create=lambda _client, _wf: _FakeStream(items)),
     )
     req = RunSubagentTurnInput(

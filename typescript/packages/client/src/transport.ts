@@ -9,7 +9,7 @@ export interface SubmitMessageResponse {
   turn_number: number;
   turn_id: string;
   message_id: string;
-  accepted_offset: number;
+  accepted_offset: string | null;
   disposition: MessageDisposition;
 }
 
@@ -36,7 +36,7 @@ export interface ToolApprovalDecision {
 export interface SessionTransport {
   /** Replay the session's merged event stream from `fromOffset`, then tail it. Ends when the
    *  agent is idle and caught up. */
-  attach(sessionId: string, fromOffset: number, signal: AbortSignal): AsyncIterable<AgentSseFrame>;
+  attach(sessionId: string, fromOffset: string, signal: AbortSignal): AsyncIterable<AgentSseFrame>;
   submitMessage(
     sessionId: string,
     message: { type: string; payload: unknown },
@@ -87,10 +87,11 @@ export class HttpTransport implements SessionTransport, SessionStarter {
 
   async *attach(
     sessionId: string,
-    fromOffset: number,
+    fromOffset: string,
     signal: AbortSignal
   ): AsyncIterable<AgentSseFrame> {
-    const query = `session_id=${encodeURIComponent(sessionId)}&from_offset=${fromOffset}`;
+    const query = `session_id=${encodeURIComponent(sessionId)}` +
+      (fromOffset ? `&from_offset=${encodeURIComponent(fromOffset)}` : "");
     const response = await this.#request(`attach?${query}`, { signal });
     yield* readSse(response);
   }

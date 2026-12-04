@@ -59,7 +59,7 @@ describe("restoring a stored run", () => {
     void controller.selectSession("wf-hidden");
     await waitFor("the stored frames", () => controller.frames.length === frames.length, 3_000);
     await waitFor("the stream", () => attachedFrom.length === 1);
-    assert.equal(attachedFrom[0], frames.length, "the stream resumes past what was restored");
+    assert.equal(attachedFrom[0], String(frames.length), "the stream resumes past what was restored");
     controller.pause();
   });
 });

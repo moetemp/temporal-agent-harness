@@ -14,12 +14,12 @@ registered in ``agents.toml`` and driven by the packaged web app. See ``README.m
 from __future__ import annotations
 
 from temporalio import workflow
-from temporalio.contrib.workflow_streams import WorkflowStream
 
 with workflow.unsafe.imports_passed_through():
     from agents import Agent as OpenAIAgent
     from agents import Runner, TResponseInputItem
 
+    from temporal_agent_kit.workflow_streams import WorkflowStreams
     from temporal_agent_kit.ai_sdks.openai_agents import as_openai_agent_tool
     from temporal_agent_kit import agent
     from temporal_agent_kit.agent_protocol import (
@@ -57,7 +57,7 @@ class OpenAIHelloAgentWorkflow:
     def __init__(self, config: AgentConfig) -> None:
         self._runner = AgentWorkflowRunner(
             config,
-            stream=WorkflowStream(),
+            stream=WorkflowStreams(),
             # Hello-world stance: don't gate tool calls. A caller can tighten this per
             # session via AgentConfig.approval_policy.
             approval_policy_default=ToolApprovalPolicy.dangerously_skip_all(),
