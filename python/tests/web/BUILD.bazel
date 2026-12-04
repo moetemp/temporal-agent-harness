@@ -56,6 +56,7 @@ agent_kit_pytest_test(
     data = ["//python/examples/monty:agents_files"],
     imports = ["../.."],
     deps = [
+        "//python/temporal_agent_kit:stream_context",
         "//python/temporal_agent_kit/agent_protocol:__init__",
         "//python/temporal_agent_kit/ui:__init__",
         "//python/temporal_agent_kit/web:__init__",

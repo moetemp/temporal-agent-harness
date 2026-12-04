@@ -299,9 +299,13 @@ agent_kit_pytest_test(
     deps = [
         ":conftest",
         "//python/temporal_agent_kit:agent_client",
+        "//python/temporal_agent_kit:event_stream",
+        "//python/temporal_agent_kit:stream_backend",
+        "//python/temporal_agent_kit:stream_context",
         "//python/temporal_agent_kit/agent_protocol:__init__",
         "//python/temporal_agent_kit/stream_merge:__init__",
         "//python/temporal_agent_kit/stream_merge:cursor",
+        "@pypi//pydantic",
         "@pypi//pytest",
         "@pypi//temporalio",
     ],

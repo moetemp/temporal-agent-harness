@@ -26,6 +26,7 @@ with workflow.unsafe.imports_passed_through():
         not _HAS_STREAMS, reason="Requires Temporal SDK support for Streams"
     )
     if _HAS_STREAMS:
+        # gazelle:ignore temporalio.streams
         from temporalio.streams import StreamConfig
         from temporalio.nexus.system.stream_service import StreamRef
         from temporalio.testing import MemoryStreamStore
