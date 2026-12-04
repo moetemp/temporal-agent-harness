@@ -16,7 +16,7 @@ self._runner = AgentWorkflowRunner(
 ```
 
 To select Workflow Streams explicitly, pass `stream=WorkflowStreams()` from
-`temporal_agent_kit.workflow_streams`. Workflow Streams needs no separate Store.
+`temporal_agent_kit.workflow_streams`.
 
 `Streams` and `WorkflowStreams` implement `StreamBackend`.
 Both backends use the same publishing and reader interfaces. Each agent has its own
@@ -82,5 +82,6 @@ The root resume cursor retains the existing subagent behavior. A reconnect after
 child's dispatch can omit that child's remaining detail. Omit the cursor to read it again.
 This change does not add attempt replacement or continue-as-new support.
 
-Direct TypeScript readers and Nexus polling still require Workflow Streams.
+Direct TypeScript readers and Nexus polling require Workflow Streams. The Nexus
+send operation can accept a message before it learns that polling is unavailable.
 The browser console reads Streams through the Python server.

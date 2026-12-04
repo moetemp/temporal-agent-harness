@@ -26,6 +26,7 @@ from temporalio.contrib.workflow_streams import WorkflowStreamClient
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import UnsandboxedWorkflowRunner, Worker
 
+from temporal_agent_kit.stream_context import WorkflowStreamsLocation
 from temporal_agent_kit.workflow_streams import WorkflowStreams
 from temporal_agent_kit.ai_sdks.openai_agents import (
     as_kit_mcp_server,
@@ -383,7 +384,7 @@ def test_steer_outside_a_message_handler_raises(monkeypatch):
     monkeypatch.setattr(aw.workflow, "uuid4", lambda: uuid.uuid4())
     runner = AgentWorkflowRunner(
         AgentConfig(),
-        stream=MagicMock(),
+        stream=MagicMock(location=WorkflowStreamsLocation()),
         approval_policy_default=ToolApprovalPolicy.dangerously_skip_all(),
     )
     with pytest.raises(RuntimeError, match="within a message handler"):

@@ -76,7 +76,7 @@ from temporal_agent_kit.agent_workflow import (
     AgentInitData,
     agent_init_data,
 )
-from temporal_agent_kit.stream_context import TurnStreamContext
+from temporal_agent_kit.stream_context import TurnStreamContext, WorkflowStreamsLocation
 
 
 def _ctx(tool_name: str, **kwargs) -> AutoApprovalContext:
@@ -1529,7 +1529,7 @@ def offline_build(monkeypatch):
     monkeypatch.setattr(aw.workflow, "uuid4", lambda: uuid.uuid4())
 
     def build(config: AgentConfig):
-        stream = MagicMock()
+        stream = MagicMock(location=WorkflowStreamsLocation())
         stream.topic.return_value = MagicMock()
         return AgentWorkflowRunner(
             config,
@@ -1558,7 +1558,7 @@ def offline_build_policy(monkeypatch):
         auto_mode_evaluator=None,
         auto_approval_criteria=None,
     ):
-        stream = MagicMock()
+        stream = MagicMock(location=WorkflowStreamsLocation())
         stream.topic.return_value = MagicMock()
         return AgentWorkflowRunner(
             config,

@@ -15,6 +15,7 @@ import {
   type AgentMessageReply,
   workflowCursor,
   workflowOffset,
+  RunSubagentTurnInputSchema,
   type RunSubagentTurnInput,
   type SubagentTurnResult,
 } from "@temporalio/agent-kit/agent-protocol";
@@ -74,7 +75,8 @@ async function submit(client: Client, req: RunSubagentTurnInput): Promise<TurnPr
   }
 }
 
-export async function runSubagentTurn(req: RunSubagentTurnInput): Promise<SubagentTurnResult> {
+export async function runSubagentTurn(input: unknown): Promise<SubagentTurnResult> {
+  const req = RunSubagentTurnInputSchema.parse(input);
   const ctx = Context.current();
   const client = ctx.client;
   // A cancellation (from a heartbeat or worker shutdown) ends every wait below and is rethrown.

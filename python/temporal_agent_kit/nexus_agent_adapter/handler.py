@@ -234,7 +234,9 @@ class AgentServiceHandler:
             )
         if isinstance(reply.accepted_offset, StreamsCursor):
             raise HandlerError(
-                "Nexus polling requires Workflow Streams", type=HandlerErrorType.BAD_REQUEST
+                f"Message {reply.message_id} was accepted for turn {reply.turn_number}. "
+                "Nexus polling requires Workflow Streams.",
+                type=HandlerErrorType.BAD_REQUEST,
             )
         return SendMessageOutput(
             turn_number=reply.turn_number,
