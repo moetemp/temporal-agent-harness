@@ -1529,7 +1529,9 @@ def offline_build(monkeypatch):
     monkeypatch.setattr(aw.workflow, "uuid4", lambda: uuid.uuid4())
 
     def build(config: AgentConfig):
-        stream = MagicMock(location=WorkflowStreamsLocation())
+        stream = MagicMock(
+            location=WorkflowStreamsLocation(transport="workflow_streams")
+        )
         stream.topic.return_value = MagicMock()
         return AgentWorkflowRunner(
             config,
@@ -1558,7 +1560,9 @@ def offline_build_policy(monkeypatch):
         auto_mode_evaluator=None,
         auto_approval_criteria=None,
     ):
-        stream = MagicMock(location=WorkflowStreamsLocation())
+        stream = MagicMock(
+            location=WorkflowStreamsLocation(transport="workflow_streams")
+        )
         stream.topic.return_value = MagicMock()
         return AgentWorkflowRunner(
             config,

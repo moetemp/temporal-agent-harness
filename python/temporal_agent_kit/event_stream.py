@@ -78,7 +78,9 @@ async def stream_location(
                         if exc.status != RPCStatusCode.FAILED_PRECONDITION:
                             raise
                     else:
-                        return WorkflowStreamsLocation(), description.run_id
+                        return WorkflowStreamsLocation(
+                            transport="workflow_streams"
+                        ), description.run_id
                 if value is not None and value != "opening":
                     return TypeAdapter(StreamLocation).validate_python(
                         value
@@ -106,14 +108,18 @@ def _workflow_offset(cursor: StreamCursor | None) -> int:
 
 
 class _WorkflowStreamsReader:
-    location = WorkflowStreamsLocation()
+    location = WorkflowStreamsLocation(transport="workflow_streams")
 
     def __init__(self, client: Client, workflow_id: str) -> None:
         self._stream = WorkflowStreamClient.create(client, workflow_id)
 
     async def get_offset(self) -> StreamCursor | None:
         offset = await self._stream.get_offset()
-        return WorkflowStreamsCursor(from_offset=offset) if offset else None
+        return (
+            WorkflowStreamsCursor(transport="workflow_streams", from_offset=offset)
+            if offset
+            else None
+        )
 
     async def is_caught_up(
         self, cursor: StreamCursor | None, head: StreamCursor | None
@@ -138,7 +144,9 @@ class _WorkflowStreamsReader:
                 yield StreamItem(
                     item.data,
                     item.offset,
-                    WorkflowStreamsCursor(from_offset=item.offset + 1),
+                    WorkflowStreamsCursor(
+                        transport="workflow_streams", from_offset=item.offset + 1
+                    ),
                 )
 
 

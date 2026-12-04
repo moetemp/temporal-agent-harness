@@ -74,7 +74,9 @@ async def test_cancelled_flush_preserves_pending_write(monkeypatch, blocked):
 
     async def open_stream(self, store):
         await wait_at("open")
-        self._location = StreamsLocation(store="memory", stream_id="events")
+        self._location = StreamsLocation(
+            transport="streams", store="memory", stream_id="events"
+        )
         return SimpleNamespace(append=append)
 
     monkeypatch.setattr(Streams, "_open", open_stream)
@@ -106,7 +108,9 @@ async def test_closed_reader_drains_final_records_after_workflow_id_reuse():
     selected = SimpleNamespace(
         run_id="original",
         memo_value=AsyncMock(
-            return_value={"transport": "streams", "stream_id": "events", "store": "memory"}
+            return_value={
+                "transport": "streams", "stream_id": "events", "store": "memory"
+            }
         ),
     )
     current = SimpleNamespace(describe=AsyncMock(side_effect=[
@@ -135,16 +139,21 @@ async def test_closed_reader_drains_final_records_after_workflow_id_reuse():
     original.describe.assert_awaited_once()
 
     assert await reader.is_caught_up(
-        StreamsCursor(after_offset="62"), StreamsCursor(after_offset="62")
+        StreamsCursor(transport="streams", after_offset="62"),
+        StreamsCursor(transport="streams", after_offset="62"),
     )
     assert await reader.is_caught_up(
-        StreamsCursor(after_offset="62"), StreamsCursor(after_offset="61")
+        StreamsCursor(transport="streams", after_offset="62"),
+        StreamsCursor(transport="streams", after_offset="61"),
     )
     assert not await reader.is_caught_up(
-        StreamsCursor(after_offset="62"), StreamsCursor(after_offset="6200")
+        StreamsCursor(transport="streams", after_offset="62"),
+        StreamsCursor(transport="streams", after_offset="6200"),
     )
     assert await reader.is_caught_up(None, None)
-    assert not await reader.is_caught_up(None, StreamsCursor(after_offset="62"))
+    assert not await reader.is_caught_up(
+        None, StreamsCursor(transport="streams", after_offset="62")
+    )
 
 
 @activity.defn

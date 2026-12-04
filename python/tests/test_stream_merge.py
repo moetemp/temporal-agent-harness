@@ -205,7 +205,9 @@ class _FakeHandle:
                     yield StreamItem(
                         data=events[offset],
                         offset=offset,
-                        resume_cursor=WorkflowStreamsCursor(from_offset=offset + 1),
+                        resume_cursor=WorkflowStreamsCursor(
+                            transport="workflow_streams", from_offset=offset + 1
+                        ),
                     )
                 if live_tail:
                     # Block forever (until cancelled by aclose) — a live, idle workflow's poll.
@@ -286,7 +288,9 @@ async def _run_merge(
         async for ev, resume_offset, _ in merge_stream(
             client=None,
             root_workflow_id=root,
-            root_from_offset=WorkflowStreamsCursor(from_offset=root_from_offset),
+            root_from_offset=WorkflowStreamsCursor(
+                transport="workflow_streams", from_offset=root_from_offset
+            ),
             skip_until_turn_id=skip_until_turn_id,
             select=select,
             should_stop=should_stop or _never_stop,
@@ -364,7 +368,9 @@ def test_open_gate_holds_child_until_message_sent_emitted():
     # _ms stamps subagent_id = child[:6] ("C"); the mount carries it so a later give-up can label
     # the child even if it delivered no events of its own.
     assert mount == MountChild(
-        workflow_id="C", from_offset=WorkflowStreamsCursor(from_offset=7), subagent_id="C"
+        workflow_id="C",
+        from_offset=WorkflowStreamsCursor(transport="workflow_streams", from_offset=7),
+        subagent_id="C",
     )
     assert gates.ready(is_child=True, source_workflow_id="C", ev=child_ts)
 
@@ -1116,7 +1122,7 @@ async def test_location_waits_for_initial_declaration(monkeypatch):
     from temporalio.client import WorkflowExecutionStatus, WorkflowQueryFailedError
     from temporal_agent_kit.stream_context import StreamsLocation
 
-    location = StreamsLocation(store="memory", stream_id="events")
+    location = StreamsLocation(transport="streams", store="memory", stream_id="events")
     values = [None, None, "opening", location.model_dump()]
     describe = AsyncMock(
         side_effect=[
@@ -1164,7 +1170,7 @@ def test_recorded_integer_cursors_decode_but_new_records_are_tagged():
     event = _ms("P", 1, child="C", child_turn=1).model_dump()
     event["event"]["from_offset"] = 4
     parsed = AgentEvent.model_validate(event)
-    cursor = WorkflowStreamsCursor(from_offset=4)
+    cursor = WorkflowStreamsCursor(transport="workflow_streams", from_offset=4)
     assert parsed.event.from_offset == cursor
     assert parsed.model_dump()["event"]["from_offset"] == cursor.model_dump()
     reply = TypeAdapter(AgentMessageReply).validate_python(

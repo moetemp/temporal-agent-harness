@@ -384,7 +384,9 @@ def test_steer_outside_a_message_handler_raises(monkeypatch):
     monkeypatch.setattr(aw.workflow, "uuid4", lambda: uuid.uuid4())
     runner = AgentWorkflowRunner(
         AgentConfig(),
-        stream=MagicMock(location=WorkflowStreamsLocation()),
+        stream=MagicMock(
+            location=WorkflowStreamsLocation(transport="workflow_streams")
+        ),
         approval_policy_default=ToolApprovalPolicy.dangerously_skip_all(),
     )
     with pytest.raises(RuntimeError, match="within a message handler"):

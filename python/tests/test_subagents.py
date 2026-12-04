@@ -380,7 +380,9 @@ class _FakeItem:
 
     def __init__(self, offset: int, data: AgentEvent) -> None:
         self.offset = offset
-        self.resume_cursor = WorkflowStreamsCursor(from_offset=offset + 1)
+        self.resume_cursor = WorkflowStreamsCursor(
+            transport="workflow_streams", from_offset=offset + 1
+        )
         self.data = data
 
 

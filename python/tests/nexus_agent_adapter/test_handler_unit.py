@@ -16,7 +16,11 @@ from temporalio.exceptions import ApplicationError
 from temporalio.service import RPCError, RPCStatusCode
 
 from temporal_agent_kit.agent_client import MidTurnRejectedError
-from temporal_agent_kit.stream_context import WorkflowStreamsCursor
+from temporal_agent_kit.stream_context import (
+    StreamsLocation,
+    WorkflowStreamsCursor,
+    WorkflowStreamsLocation,
+)
 from temporal_agent_kit.agent_protocol import (
     AGENT_ID_LENGTH,
     AgentConfig,
@@ -153,7 +157,14 @@ async def test_provide_callback_result_unwraps_a_scalar_result(
 @patch("temporal_agent_kit.nexus_agent_adapter.handler.AgentClient")
 async def test_send_agent_message_starts_the_session_with_the_callers_config_and_data(
     mock_agent_client_cls: MagicMock,
+    monkeypatch,
 ) -> None:
+    monkeypatch.setattr(
+        "temporal_agent_kit.nexus_agent_adapter.handler.stream_location",
+        AsyncMock(
+            return_value=(WorkflowStreamsLocation(transport="workflow_streams"), "run")
+        ),
+    )
     mock_agent_client = mock_agent_client_cls.return_value
     mock_agent_client.start_and_submit_message = AsyncMock(
         return_value=AgentMessageReply(
@@ -161,7 +172,9 @@ async def test_send_agent_message_starts_the_session_with_the_callers_config_and
             turn_id="turn-3",
             message_id="m-1",
             disposition=MessageDisposition.QUEUED,
-            accepted_offset=WorkflowStreamsCursor(from_offset=17),
+            accepted_offset=WorkflowStreamsCursor(
+                transport="workflow_streams", from_offset=17
+            ),
         )
     )
     handler = AgentServiceHandler(client=MagicMock(), config=_CONFIG)
@@ -209,7 +222,14 @@ async def test_send_agent_message_starts_the_session_with_the_callers_config_and
 @patch("temporal_agent_kit.nexus_agent_adapter.handler.AgentClient")
 async def test_send_agent_message_without_start_config_uses_the_agents_defaults(
     mock_agent_client_cls: MagicMock,
+    monkeypatch,
 ) -> None:
+    monkeypatch.setattr(
+        "temporal_agent_kit.nexus_agent_adapter.handler.stream_location",
+        AsyncMock(
+            return_value=(WorkflowStreamsLocation(transport="workflow_streams"), "run")
+        ),
+    )
     mock_agent_client = mock_agent_client_cls.return_value
     mock_agent_client.start_and_submit_message = AsyncMock(
         return_value=AgentMessageReply(
@@ -223,6 +243,37 @@ async def test_send_agent_message_without_start_config_uses_the_agents_defaults(
     kwargs = mock_agent_client.start_and_submit_message.await_args.kwargs
     assert kwargs["start_config"] == AgentConfig()
     assert kwargs["start_data"] is None
+
+
+@pytest.mark.parametrize("lookup_fails", [False, True])
+@patch("temporal_agent_kit.nexus_agent_adapter.handler.AgentClient")
+async def test_nexus_reports_acceptance_when_polling_is_unavailable(
+    mock_agent_client_cls, monkeypatch, lookup_fails
+):
+    mock_agent_client_cls.return_value.start_and_submit_message = AsyncMock(
+        return_value=AgentMessageReply(
+            turn_number=1,
+            turn_id="t",
+            message_id="m",
+            disposition=MessageDisposition.OPENED,
+        )
+    )
+    lookup = AsyncMock(
+        return_value=(
+            StreamsLocation(transport="streams", store="memory", stream_id="s"),
+            "run",
+        ),
+        side_effect=RuntimeError("failed lookup") if lookup_fails else None,
+    )
+    monkeypatch.setattr(
+        "temporal_agent_kit.nexus_agent_adapter.handler.stream_location", lookup
+    )
+    handler = AgentServiceHandler(client=MagicMock(), config=_CONFIG)
+    with pytest.raises(HandlerError, match="Message m was accepted for turn 1") as err:
+        await handler.send_agent_message(_ctx(), _send_input())
+    assert err.value.type == (
+        HandlerErrorType.UNAVAILABLE if lookup_fails else HandlerErrorType.BAD_REQUEST
+    )
 
 
 async def test_send_agent_message_rejects_an_invalid_start_config_as_bad_request() -> None:

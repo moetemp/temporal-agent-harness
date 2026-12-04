@@ -12,7 +12,7 @@ from temporal_agent_kit.stream_context import (
 class WorkflowStreams(StreamBackend):
     @property
     def location(self) -> WorkflowStreamsLocation:
-        return WorkflowStreamsLocation()
+        return WorkflowStreamsLocation(transport="workflow_streams")
 
     def __init__(self) -> None:
         self._stream = WorkflowStream()
@@ -28,4 +28,8 @@ class WorkflowStreams(StreamBackend):
 
     def accepted_offset(self) -> WorkflowStreamsCursor | None:
         offset = self._stream._on_offset()
-        return WorkflowStreamsCursor(from_offset=offset) if offset else None
+        return (
+            WorkflowStreamsCursor(transport="workflow_streams", from_offset=offset)
+            if offset
+            else None
+        )

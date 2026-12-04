@@ -8,6 +8,7 @@ py_library(
     visibility = ["//python:__subpackages__"],
     deps = [
         "//python/temporal_agent_kit:agent_client",
+        "//python/temporal_agent_kit:event_stream",
         "//python/temporal_agent_kit:stream_context",
         "//python/temporal_agent_kit/agent_protocol:__init__",
         "//python/temporal_agent_kit/nexus_agent_adapter/generated:__init__",

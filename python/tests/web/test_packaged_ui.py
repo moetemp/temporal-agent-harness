@@ -151,11 +151,16 @@ class _FakeTemporalClient:
 @pytest.mark.parametrize(
     ("token", "cursor", "location", "offset"),
     [
-        ("42", WorkflowStreamsCursor(from_offset=42), WorkflowStreamsLocation(), 41),
+        (
+            "42",
+            WorkflowStreamsCursor(transport="workflow_streams", from_offset=42),
+            WorkflowStreamsLocation(transport="workflow_streams"),
+            41,
+        ),
         (
             "00ff",
-            StreamsCursor(after_offset="00ff"),
-            StreamsLocation(store="test", stream_id="events"),
+            StreamsCursor(transport="streams", after_offset="00ff"),
+            StreamsLocation(transport="streams", store="test", stream_id="events"),
             "00ff",
         ),
     ],

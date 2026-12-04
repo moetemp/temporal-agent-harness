@@ -120,7 +120,7 @@ class Streams(StreamBackend):
                 "The Stream Store returned a reference without a store name"
             )
         self._location = StreamsLocation(
-            store=stream.ref.store, stream_id=stream.ref.id
+            transport="streams", store=stream.ref.store, stream_id=stream.ref.id
         )
         return stream
 
@@ -128,7 +128,9 @@ class Streams(StreamBackend):
         stream = await asyncio.shield(self._opening)
         result = await stream.append(*events)
         if result.last_offset:
-            self._accepted_offset = StreamsCursor(after_offset=result.last_offset.hex())
+            self._accepted_offset = StreamsCursor(
+                transport="streams", after_offset=result.last_offset.hex()
+            )
 
     @property
     def publisher(self) -> EventPublisher:
@@ -207,7 +209,11 @@ class StreamsReader:
 
     async def get_offset(self) -> StreamCursor | None:
         head = (await self._stream.describe()).last_offset
-        return StreamsCursor(after_offset=head.hex()) if head else None
+        return (
+            StreamsCursor(transport="streams", after_offset=head.hex())
+            if head
+            else None
+        )
 
     async def is_caught_up(
         self, cursor: StreamCursor | None, head: StreamCursor | None
@@ -238,5 +244,7 @@ class StreamsReader:
             for record in page.records:
                 offset = record.offset
                 yield StreamItem(
-                    record.body, offset.hex(), StreamsCursor(after_offset=offset.hex())
+                    record.body,
+                    offset.hex(),
+                    StreamsCursor(transport="streams", after_offset=offset.hex()),
                 )

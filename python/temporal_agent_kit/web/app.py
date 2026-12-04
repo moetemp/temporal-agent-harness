@@ -399,9 +399,13 @@ def create_agent_kit_app(
                     case WorkflowStreamsLocation():
                         if not from_offset.isascii() or not from_offset.isdecimal():
                             raise ValueError("Invalid Workflow Streams offset")
-                        cursor = WorkflowStreamsCursor(from_offset=int(from_offset))
+                        cursor = WorkflowStreamsCursor(
+                            transport="workflow_streams", from_offset=int(from_offset)
+                        )
                     case StreamsLocation():
-                        cursor = StreamsCursor(after_offset=from_offset)
+                        cursor = StreamsCursor(
+                            transport="streams", after_offset=from_offset
+                        )
                     case _ as unknown:
                         assert_never(unknown)
         except ValueError as error:

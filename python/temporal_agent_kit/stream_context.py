@@ -8,11 +8,11 @@ from pydantic import BaseModel, BeforeValidator, Field
 
 
 class WorkflowStreamsLocation(BaseModel):
-    transport: Literal["workflow_streams"] = "workflow_streams"
+    transport: Literal["workflow_streams"]
 
 
 class StreamsLocation(BaseModel):
-    transport: Literal["streams"] = "streams"
+    transport: Literal["streams"]
     store: str
     stream_id: str
 
@@ -23,12 +23,12 @@ StreamLocation = Annotated[
 
 
 class WorkflowStreamsCursor(BaseModel):
-    transport: Literal["workflow_streams"] = "workflow_streams"
+    transport: Literal["workflow_streams"]
     from_offset: int = Field(ge=0, strict=True)
 
 
 class StreamsCursor(BaseModel):
-    transport: Literal["streams"] = "streams"
+    transport: Literal["streams"]
     after_offset: str = Field(pattern=r"^(?:[0-9a-f]{2})+$")
 
 
@@ -40,7 +40,11 @@ StreamCursor = Annotated[
 def _legacy_cursor(value: object) -> object:
     # Released Workflow Streams histories carry integer positions.
     if type(value) is int:
-        return WorkflowStreamsCursor(from_offset=value) if value else None
+        return (
+            WorkflowStreamsCursor(transport="workflow_streams", from_offset=value)
+            if value
+            else None
+        )
     return value
 
 
@@ -75,4 +79,6 @@ class TurnStreamContext(BaseModel):
         "is no longer its workflow_id but a short, parent-assignable handle."
     )
     # Activity inputs recorded before transport declarations omit this field.
-    stream_location: StreamLocation = Field(default_factory=WorkflowStreamsLocation)
+    stream_location: StreamLocation = Field(
+        default_factory=lambda: WorkflowStreamsLocation(transport="workflow_streams")
+    )

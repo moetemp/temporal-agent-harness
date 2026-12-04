@@ -1050,7 +1050,6 @@
       "properties": {
         "transport": {
           "const": "streams",
-          "default": "streams",
           "title": "Transport",
           "type": "string"
         },
@@ -1737,7 +1736,6 @@
       "properties": {
         "transport": {
           "const": "workflow_streams",
-          "default": "workflow_streams",
           "title": "Transport",
           "type": "string"
         },
