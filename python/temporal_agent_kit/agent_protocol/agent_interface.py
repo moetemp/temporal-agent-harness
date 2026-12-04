@@ -21,6 +21,8 @@ from pydantic import (
     model_validator,
 )
 
+from temporal_agent_kit.stream_context import RecordedCursor
+
 # ---------------------------------------------------------------------------
 # Protocol constants — workflow must use these exact names
 # ---------------------------------------------------------------------------
@@ -950,7 +952,7 @@ class AgentMessageReply:
     turn_id: str
     message_id: str
     disposition: MessageDisposition
-    accepted_offset: int | str = 0
+    accepted_offset: RecordedCursor = None
 
 
 @dataclass

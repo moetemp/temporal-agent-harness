@@ -10,7 +10,7 @@ import {
   type SubscribeOptions,
   type WorkflowStreamItem,
 } from "@temporalio/workflow-streams/client";
-import { TURN_EVENTS_TOPIC, type AgentEvent } from "@temporalio/agent-kit/agent-protocol";
+import { TURN_EVENTS_TOPIC, workflowOffset, type AgentEvent } from "@temporalio/agent-kit/agent-protocol";
 
 export const DEFAULT_STALL_GRACE_SECONDS = 5;
 
@@ -226,12 +226,9 @@ export class Gates {
     | null {
     const e = ev.event;
     if (e.type === "subagent_message_sent") {
-      if (typeof e.from_offset !== "number") {
-        throw new Error("Use the Python client to read subagents that use Streams");
-      }
       this.opened.add(Gates.key(e.workflow_id, e.subagent_turn));
       return {
-        mount: { workflowId: e.workflow_id, fromOffset: e.from_offset, subagentId: e.subagent_id },
+        mount: { workflowId: e.workflow_id, fromOffset: workflowOffset(e.from_offset), subagentId: e.subagent_id },
       };
     }
     if (e.type === "subagent_stopped") return { unmount: e.workflow_id };

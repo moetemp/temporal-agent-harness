@@ -1046,6 +1046,27 @@
       "title": "SteeringEnqueued",
       "type": "object"
     },
+    "StreamsCursor": {
+      "properties": {
+        "transport": {
+          "const": "streams",
+          "default": "streams",
+          "title": "Transport",
+          "type": "string"
+        },
+        "after_offset": {
+          "pattern": "^(?:[0-9a-f]{2})+$",
+          "title": "After Offset",
+          "type": "string"
+        }
+      },
+      "required": [
+        "transport",
+        "after_offset"
+      ],
+      "title": "StreamsCursor",
+      "type": "object"
+    },
     "SubagentMessageSent": {
       "description": "This agent dispatched one message (a turn) to a subagent it is driving.",
       "properties": {
@@ -1083,13 +1104,27 @@
         "from_offset": {
           "anyOf": [
             {
-              "type": "integer"
+              "discriminator": {
+                "mapping": {
+                  "streams": "#/$defs/StreamsCursor",
+                  "workflow_streams": "#/$defs/WorkflowStreamsCursor"
+                },
+                "propertyName": "transport"
+              },
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/WorkflowStreamsCursor"
+                },
+                {
+                  "$ref": "#/$defs/StreamsCursor"
+                }
+              ]
             },
             {
-              "type": "string"
+              "type": "null"
             }
           ],
-          "default": 0,
+          "default": null,
           "description": "The offset in the SUBAGENT's OWN stream at which this turn's events begin (the child stream position the parent resumes consumption from for this turn). A client merging the parent + subagent streams positions the child cursor here the first time it mounts the child — so a merge that starts mid-session (resuming at a parent turn that is not the child's first) skips the child's pre-resume history, whose own message_sent markers are not on the merged stream and could otherwise never be ordered. Unrelated address space from the parent stream's offsets.",
           "title": "From Offset"
         }
@@ -1696,6 +1731,27 @@
         "type"
       ],
       "title": "TurnStarted",
+      "type": "object"
+    },
+    "WorkflowStreamsCursor": {
+      "properties": {
+        "transport": {
+          "const": "workflow_streams",
+          "default": "workflow_streams",
+          "title": "Transport",
+          "type": "string"
+        },
+        "from_offset": {
+          "minimum": 0,
+          "title": "From Offset",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "transport",
+        "from_offset"
+      ],
+      "title": "WorkflowStreamsCursor",
       "type": "object"
     }
   }

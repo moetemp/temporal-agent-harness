@@ -1,19 +1,50 @@
-# ABOUTME: Internal harness models for activity-side stream publishing. These are NOT protocol
-# wire types (not events, not signal/update/query payloads) — they're plumbing the harness uses
-# to let an activity publish stream events back to its workflow's turn. Kept in their own leaf
-# module (stdlib + pydantic only, importing nothing else from ``harness``) so BOTH the workflow-
-# side runner (``harness/agent_workflow.py``) AND the sandbox-safe activity contracts in
-# ``harness/agent_protocol`` (e.g. ``RunSubagentTurnInput``) can embed them without a circular
-# import — and without leaking internal machinery into the public ``agent_protocol`` surface.
+"""Stream locations, protocol cursors, and the activity publishing context."""
 
 from __future__ import annotations
 
-from pydantic import BaseModel, Field
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, BeforeValidator, Field
 
 
-class StreamLocation(BaseModel):
+class WorkflowStreamsLocation(BaseModel):
+    transport: Literal["workflow_streams"] = "workflow_streams"
+
+
+class StreamsLocation(BaseModel):
+    transport: Literal["streams"] = "streams"
     store: str
     stream_id: str
+
+
+StreamLocation = Annotated[
+    WorkflowStreamsLocation | StreamsLocation, Field(discriminator="transport")
+]
+
+
+class WorkflowStreamsCursor(BaseModel):
+    transport: Literal["workflow_streams"] = "workflow_streams"
+    from_offset: int = Field(ge=0, strict=True)
+
+
+class StreamsCursor(BaseModel):
+    transport: Literal["streams"] = "streams"
+    after_offset: str = Field(pattern=r"^(?:[0-9a-f]{2})+$")
+
+
+StreamCursor = Annotated[
+    WorkflowStreamsCursor | StreamsCursor, Field(discriminator="transport")
+]
+
+
+def _legacy_cursor(value: object) -> object:
+    # Released Workflow Streams histories carry integer positions.
+    if type(value) is int:
+        return WorkflowStreamsCursor(from_offset=value) if value else None
+    return value
+
+
+RecordedCursor = Annotated[StreamCursor | None, BeforeValidator(_legacy_cursor)]
 
 
 class TurnStreamContext(BaseModel):
@@ -43,6 +74,5 @@ class TurnStreamContext(BaseModel):
         "derive it from ``activity.info()`` (which only knows the workflow_id), and the agent's id "
         "is no longer its workflow_id but a short, parent-assignable handle."
     )
-    stream_location: StreamLocation | None = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
+    # Activity inputs recorded before transport declarations omit this field.
+    stream_location: StreamLocation = Field(default_factory=WorkflowStreamsLocation)

@@ -17,7 +17,10 @@ py_library(
     srcs = ["agent_interface.py"],
     imports = ["../.."],
     visibility = ["//:__subpackages__"],
-    deps = ["@pypi//pydantic"],
+    deps = [
+        "//python/temporal_agent_kit:stream_context",
+        "@pypi//pydantic",
+    ],
 )
 
 py_library(
@@ -27,6 +30,7 @@ py_library(
     visibility = ["//:__subpackages__"],
     deps = [
         ":agent_interface",
+        "//python/temporal_agent_kit:stream_context",
         "@pypi//pydantic",
     ],
 )

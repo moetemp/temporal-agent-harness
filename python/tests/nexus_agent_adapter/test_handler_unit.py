@@ -16,6 +16,7 @@ from temporalio.exceptions import ApplicationError
 from temporalio.service import RPCError, RPCStatusCode
 
 from temporal_agent_kit.agent_client import MidTurnRejectedError
+from temporal_agent_kit.stream_context import WorkflowStreamsCursor
 from temporal_agent_kit.agent_protocol import (
     AGENT_ID_LENGTH,
     AgentConfig,
@@ -160,7 +161,7 @@ async def test_send_agent_message_starts_the_session_with_the_callers_config_and
             turn_id="turn-3",
             message_id="m-1",
             disposition=MessageDisposition.QUEUED,
-            accepted_offset=17,
+            accepted_offset=WorkflowStreamsCursor(from_offset=17),
         )
     )
     handler = AgentServiceHandler(client=MagicMock(), config=_CONFIG)

@@ -36,7 +36,8 @@ Use the same Store and data converter in the Worker, Python client, and console 
 For Redis, configure the Temporal client with the external Store package
 
 ```python
-from temporalio.client import Client, StreamConfig
+from temporalio.client import Client
+from temporalio.streams import StreamConfig
 from temporalio_streams_redis import RedisStreamStore
 
 from temporal_agent_kit.plugin import AgentKitPlugin
@@ -57,17 +58,20 @@ The packaged CLI does not expose Store configuration. Use the app factory for St
 
 To select a specific configured Store, pass `stream=Streams(store="store-name")`
 from `temporal_agent_kit.streams`. `Streams()` uses the SDK's Store selection.
-The Workflow memo records the resolved location so readers use the same Store.
+Both transports declare their location in the Workflow memo. Older Workflow Streams
+executions can be identified by their offset query.
 `MemoryStreamStore` is useful for tests where the Worker and reader share one process.
 
 ## Resume and failures
 
 Treat the offset passed to `on_item` as opaque. Save it and pass it unchanged to
-`AgentClient.attach(from_offset=...)`. Workflow Streams uses integers. Streams uses
-opaque strings that encode the Store cursor. Streams resumes after that cursor.
-The SDK call uses `after_offset`. Workflow Streams keeps its inclusive `from_offset` API.
+`AgentClient.attach(from_offset=...)`. The cursor carries the transport and either an
+inclusive `from_offset` (Workflow Streams) or an exclusive `after_offset` (Streams).
+Omit it to read from the beginning. The HTTP API sends opaque resume tokens.
 
-Workflow and Activity writes drain before their completion. Store failures can delay
+When a Streams Activity opens a publisher, it first sends a Workflow Update that waits
+for pending Workflow appends. Each acquisition records an accepted and a completed
+Update in History. Workflow and Activity writes drain before their completion. Store failures can delay
 message acceptance and agent progress. Failed Activity attempts can leave partial or
 repeated output. An empty Store page is not the end of an active Workflow.
 
@@ -75,7 +79,7 @@ Store retention limits how long readers can resume. Keep Records for the require
 period. Workflow History cannot restore expired event bodies.
 
 The root resume cursor retains the existing subagent behavior. A reconnect after a
-child's dispatch can omit that child's remaining detail. Attach from `0` to read it again.
+child's dispatch can omit that child's remaining detail. Omit the cursor to read it again.
 This change does not add attempt replacement or continue-as-new support.
 
 Direct TypeScript readers and Nexus polling still require Workflow Streams.

@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, assert_never
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -29,7 +29,15 @@ from temporal_agent_kit.agent_client import (
     CallbackResultError,
     ToolApprovalError,
 )
-from temporal_agent_kit.agent_protocol import AgentEvent, AgentStatus
+from temporal_agent_kit.agent_protocol import AgentEvent, AgentMessageReply, AgentStatus
+from temporal_agent_kit.event_stream import EventStreamClient
+from temporal_agent_kit.stream_context import (
+    StreamCursor,
+    StreamsCursor,
+    StreamsLocation,
+    WorkflowStreamsCursor,
+    WorkflowStreamsLocation,
+)
 from temporal_agent_kit.plugin import AgentKitPlugin
 from temporal_agent_kit.ui import packaged_ui_dist
 from temporal_agent_kit.utils.large_payload import DEFAULT_PAYLOAD_STORAGE
@@ -84,7 +92,8 @@ from temporal_agent_kit.web.task_queue_status import describe_task_queue_workers
 from temporal_agent_kit.web.temporal_ui import temporal_workflows_url
 
 if TYPE_CHECKING:
-    from temporalio.client import StreamConfig
+    # gazelle:ignore temporalio.streams
+    from temporalio.streams import StreamConfig
 
 
 class RegisterAgentsRequestBody(BaseModel):
@@ -380,15 +389,26 @@ def create_agent_kit_app(
     @app.get("/api/attach")
     async def attach(
         session_id: str,
-        from_offset: str = Query("0", pattern=r"^(?:[0-9]+|streams:(?:[0-9a-f]{2})+)$"),
+        from_offset: str | None = Query(None, max_length=4096),
     ) -> StreamingResponse:
+        reader = await EventStreamClient(app.state.temporal, session_id).reader()
+        cursor = None
         try:
-            offset = int(from_offset) if from_offset.isdecimal() else from_offset
+            if from_offset and from_offset != "0":
+                match reader.location:
+                    case WorkflowStreamsLocation():
+                        if not from_offset.isascii() or not from_offset.isdecimal():
+                            raise ValueError("Invalid Workflow Streams offset")
+                        cursor = WorkflowStreamsCursor(from_offset=int(from_offset))
+                    case StreamsLocation():
+                        cursor = StreamsCursor(after_offset=from_offset)
+                    case _ as unknown:
+                        assert_never(unknown)
         except ValueError as error:
             raise HTTPException(status_code=422, detail="Invalid stream offset") from error
         client = AgentClient(temporal=app.state.temporal, workflow_id=session_id)
         return StreamingResponse(
-            await client.attach(on_item=_yield_item, from_offset=offset),
+            await client._attach_records(reader, cursor, _yield_item),
             media_type="text/event-stream",
             headers=_sse_headers(),
         )
@@ -444,11 +464,17 @@ def create_agent_kit_app(
             msg_type, payload = req.message["type"], req.message.get("payload") or {}
 
         result = await client.submit_message(msg_type, payload, update_id=_update_id(req))
-        return JSONResponse(content=asdict(result), headers={"Cache-Control": "no-store"})
+        return JSONResponse(
+            content=_message_reply(result), headers={"Cache-Control": "no-store"}
+        )
 
     @app.post("/api/chat")
     async def chat(req: ChatRequestBody):
-        def on_item(item: AgentStreamOutput, resume_offset: int | str) -> bytes:
+        def on_record(
+            item: AgentStreamOutput,
+            resume_offset: StreamCursor | None,
+            event_offset: int | str | None,
+        ) -> bytes:
             match item:
                 case AgentTurnTimeout():
                     return _sse(
@@ -463,7 +489,7 @@ def create_agent_kit_app(
                         resume_offset,
                     )
                 case _:
-                    return _yield_item(item, resume_offset)
+                    return _yield_item(item, resume_offset, event_offset)
 
         client = AgentClient(temporal=app.state.temporal, workflow_id=req.session_id)
         if isinstance(req.message, str):
@@ -472,8 +498,8 @@ def create_agent_kit_app(
             msg_type, payload = req.message["type"], req.message.get("payload") or {}
 
         return StreamingResponse(
-            await client.send_message(
-                msg_type, payload, on_item=on_item, update_id=_update_id(req)
+            await client._send_message_records(
+                msg_type, payload, on_record=on_record, update_id=_update_id(req)
             ),
             media_type="text/event-stream",
             headers=_sse_headers(),
@@ -490,7 +516,7 @@ def create_agent_kit_app(
             content={
                 "error": "joined_turn",
                 "message": str(exc),
-                "reply": asdict(exc.reply),
+                "reply": _message_reply(exc.reply),
             },
         )
 
@@ -678,14 +704,33 @@ def _update_id(req: ChatRequestBody) -> str | None:
     return f"msg-{req.request_id}" if req.request_id else None
 
 
-def _sse(event: str, data: dict, resume_offset: int | str | None = None) -> bytes:
+def _resume_token(cursor: StreamCursor | None) -> str | None:
+    match cursor:
+        case WorkflowStreamsCursor(from_offset=offset):
+            return str(offset)
+        case StreamsCursor(after_offset=position):
+            return position
+        case None:
+            return None
+        case _:
+            assert_never(cursor)
+
+
+def _message_reply(reply: AgentMessageReply) -> dict:
+    return {**asdict(reply), "accepted_offset": _resume_token(reply.accepted_offset)}
+
+
+def _sse(event: str, data: dict, resume_offset: StreamCursor | None = None) -> bytes:
     payload = {**data}
-    if resume_offset is not None:
-        payload["resume_offset"] = resume_offset
+    payload["resume_offset"] = _resume_token(resume_offset) or ""
     return f"event: {event}\ndata: {json.dumps(payload)}\n\n".encode()
 
 
-def _yield_item(item, resume_offset: int | str | None = None) -> bytes:
+def _yield_item(
+    item,
+    resume_offset: StreamCursor | None = None,
+    event_offset: int | str | None = None,
+) -> bytes:
     if isinstance(item, AgentEvent):
         payload = item.event
         data = {
@@ -699,8 +744,8 @@ def _yield_item(item, resume_offset: int | str | None = None) -> bytes:
             "message_id": item.message_id,
             "timestamp": item.timestamp,
         }
-        if item._stream_offset is not None:
-            data["event_offset"] = item._stream_offset
+        if event_offset is not None:
+            data["event_offset"] = event_offset
         return _sse(payload.type, data, resume_offset)
     return b""
 

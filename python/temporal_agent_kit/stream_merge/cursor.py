@@ -15,6 +15,7 @@ from temporalio.client import Client
 from temporal_agent_kit.agent_protocol import AgentEvent, AgentEventType
 from temporal_agent_kit.event_stream import EventStreamClient
 from temporal_agent_kit.stream_backend import StreamItem, StreamReader, StreamReadError
+from temporal_agent_kit.stream_context import StreamCursor
 
 _log = logging.getLogger(__name__)
 
@@ -54,7 +55,8 @@ class Cursor:
 
         self.head: AgentEvent | None = None
         # Only root events advance the resume cursor handed to the consumer.
-        self.head_offset: int | str = -1
+        self.head_offset: int | str | None = None
+        self.resume_cursor: StreamCursor | None = None
         # Arrival order among completed pulls — the live select policy's tiebreak (set by engine).
         self.head_seq: int = -1
         self.exhausted = False
@@ -73,7 +75,7 @@ class Cursor:
         workflow_id: str,
         is_child: bool,
         mount_index: int,
-        from_offset: int | str,
+        from_offset: StreamCursor | None,
         skip_until_turn_id: str | None = None,
         reader: StreamReader | None = None,
     ) -> "Cursor":
@@ -113,7 +115,7 @@ class Cursor:
                         self._skipping = False  # keep this turn_started as the first head
                     else:
                         continue  # discard the prior turn's tail
-                ev._stream_offset = item.offset
+                self.resume_cursor = item.resume_cursor
                 self.head = ev
                 self.head_offset = item.offset
                 return

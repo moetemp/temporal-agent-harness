@@ -46,7 +46,7 @@ describe("run_subagent_turn reads only its own reply from a shared child turn", 
       child_workflow_id: "child-wf",
       type: "ask",
       payload: {},
-      from_offset: 0,
+      from_offset: null,
       handle: "aaaaaa-bbbbbb",
       agent_key: "sample",
       parent_stream_context: {
@@ -127,7 +127,7 @@ describe("run_subagent_turn reads only its own reply from a shared child turn", 
         child_workflow_id: "child-wf",
         type: "ask",
         payload: {},
-        from_offset: 0,
+        from_offset: null,
       } as unknown as RunSubagentTurnInput;
       const err = await rejection(
         new MockActivityEnvironment({}, { client }).run(runSubagentTurn, req),
@@ -146,7 +146,7 @@ describe("run_subagent_turn sends idempotently and stops on cancellation", () =>
     child_workflow_id: "child-wf",
     type: "ask",
     payload: {},
-    from_offset: 0,
+    from_offset: null,
     handle: "aaaaaa-bbbbbb",
     agent_key: "sample",
     parent_stream_context: {
@@ -214,7 +214,7 @@ describe("run_subagent_turn sends idempotently and stops on cancellation", () =>
       turn_id: "child-turn-4",
       message_id: "ours",
       disposition: "opened",
-      accepted_offset: 0,
+      accepted_offset: null,
     };
     const client = {
       withAbortSignal: (_signal: AbortSignal, fn: () => unknown) => fn(),

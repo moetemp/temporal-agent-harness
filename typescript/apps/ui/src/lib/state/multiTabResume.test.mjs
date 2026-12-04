@@ -148,7 +148,7 @@ describe("one session, several readers", () => {
     await waitFor("the reloaded stream", () => after.frames.length === source.log.length);
     await sleep(100);
 
-    assert.equal(attachCalls[0], cached.length, "attach resumes where the cache ends");
+    assert.equal(attachCalls[0], String(cached.length), "attach resumes where the cache ends");
     assert.deepEqual(offsets(after), [...source.log.keys()], "every frame exactly once");
     assert.deepEqual(chat(after), expectedChat(5), "every message exactly once");
     after.pause();

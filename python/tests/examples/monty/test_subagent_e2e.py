@@ -340,7 +340,9 @@ async def test_human_can_message_a_live_subagent_directly(client_and_queue):
     stream = WorkflowStreamClient.create(client, child_workflow_id)
     own_turn: list[AgentEvent] = []
     async for item in stream.subscribe(
-        topics=[TURN_EVENTS_TOPIC], from_offset=reply.accepted_offset, result_type=AgentEvent
+        topics=[TURN_EVENTS_TOPIC],
+        from_offset=reply.accepted_offset.from_offset if reply.accepted_offset else 0,
+        result_type=AgentEvent,
     ):
         envelope: AgentEvent = item.data
         if envelope.turn_id != reply.turn_id:

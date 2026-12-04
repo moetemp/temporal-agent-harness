@@ -123,7 +123,7 @@ const frame = (agentId, offset, { replay = true } = {}) => ({
     turn_id: "t1",
     turn_number: 1,
     timestamp: offset,
-    resume_offset: offset + 1,
+    resume_offset: String(offset + 1),
     event_offset: offset,
     delta: `${agentId}#${offset} `,
     replay
@@ -145,7 +145,7 @@ const subagentStarted = (subagentId, workflowId, offset) => ({
     turn_id: "t1",
     turn_number: 1,
     timestamp: offset,
-    resume_offset: offset + 1,
+    resume_offset: String(offset + 1),
     event_offset: offset,
     subagent_id: subagentId,
     agent_key: "qa",
@@ -437,7 +437,7 @@ describe("frame arrival", () => {
 
     void controller.selectSession("wf-drop");
     await waitFor("the first attach", () => attachCalls.length === 1);
-    assert.equal(attachCalls[0].fromOffset, 0, "a first attach starts from the beginning");
+    assert.equal(attachCalls[0].fromOffset, "", "a first attach starts from the beginning");
 
     stream.push(...Array.from({ length: 3 }, (_, i) => frame("root", i)));
     await sleep(80);
@@ -446,7 +446,7 @@ describe("frame arrival", () => {
     await waitFor("a re-attach after the drop", () => attachCalls.length === 2, 6_000);
     assert.equal(
       attachCalls[1].fromOffset,
-      3,
+      "3",
       "a reconnect must resume from the last offset the server sent, not replay from 0"
     );
 

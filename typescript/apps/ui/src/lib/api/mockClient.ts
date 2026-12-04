@@ -265,10 +265,10 @@ export class MockAgentApi implements AgentApi {
 
   async *attach(
     sessionId: WorkflowId,
-    fromOffset: ResumeOffset = 0,
+    fromOffset: ResumeOffset = "",
     signal?: AbortSignal
   ): AsyncIterable<AgentSseFrame> {
-    if (typeof fromOffset !== "number") throw new Error("Mock streams use numeric offsets.");
+    const start = Number(fromOffset);
     const stream = this.#scenario.streams?.[sessionId] ?? this.#scenario.frames;
     if (stream === "silent") {
       await new Promise<void>((resolve) => signal?.addEventListener("abort", () => resolve(), { once: true }));
@@ -281,9 +281,8 @@ export class MockAgentApi implements AgentApi {
     const durable = Number(globalThis.sessionStorage?.getItem(durableKey)) || 0;
     for (const [index, item] of stream.entries()) {
       if (signal?.aborted) return;
-      const offset = item.data.resume_offset;
-      if (typeof offset !== "number") throw new Error("Mock streams use numeric offsets.");
-      if (offset <= fromOffset) continue;
+      const offset = Number(item.data.resume_offset);
+      if (offset <= start) continue;
       const replay = index < instant || offset <= durable;
       /* A backfill lands in network-sized chunks, not one macrotask per frame. */
       if (!replay) await sleep(this.#scenario.liveIntervalMs ?? 40);
@@ -303,7 +302,7 @@ export class MockAgentApi implements AgentApi {
         continue;
       }
       next += 1;
-      if (typeof item.data.resume_offset === "number" && item.data.resume_offset > fromOffset) {
+      if (Number(item.data.resume_offset) > start) {
         yield item;
       }
     }
@@ -325,13 +324,13 @@ export class MockAgentApi implements AgentApi {
       turn_number: turn,
       turn_id: `mock-turn-${turn}`,
       message_id: `mock-msg-${turn}`,
-      accepted_offset: 0,
+      accepted_offset: null,
       disposition: "opened"
     };
   }
 
   async *chat(_request: ChatRequest, signal?: AbortSignal): AsyncIterable<AgentSseFrame> {
-    yield* this.attach("agent-session-mock-qa", 0, signal);
+    yield* this.attach("agent-session-mock-qa", "", signal);
   }
 
   async approve(request: ToolApprovalRequest): Promise<ToolApprovalResponse> {

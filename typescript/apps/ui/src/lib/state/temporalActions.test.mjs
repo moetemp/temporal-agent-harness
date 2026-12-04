@@ -120,7 +120,7 @@ describe("Temporal actions the console spends", () => {
     await waitFor("the subagent's attach", () => calls.attach.some((c) => c.workflowId === "wf-kid"));
     assert.deepEqual(
       calls.attach.find((c) => c.workflowId === "wf-kid"),
-      { workflowId: "wf-kid", fromOffset: 7 },
+      { workflowId: "wf-kid", fromOffset: "7" },
       "attach(0) replays the child's whole history, a batch of Queries and an Update at a time"
     );
     controller.pause();

@@ -1,6 +1,6 @@
 import type { Duration } from "@temporalio/common";
 import type { z } from "zod";
-import type { AgentMessage, AutoApprovalCriteria, AutoModeEvaluator, MessageContext, MidTurn, Schema, ToolApprovalPolicy } from "../agent-protocol/index.ts";
+import type { AgentMessage, StreamCursor, AutoApprovalCriteria, AutoModeEvaluator, MessageContext, MidTurn, Schema, ToolApprovalPolicy } from "../agent-protocol/index.ts";
 import type { StateDecl } from "../state/index.ts";
 
 /** One `@agent.accepts`-style handler declaration: the static half, discoverable without a run. */
@@ -26,7 +26,7 @@ export interface Admission {
   turn_number: number;
   message_id: string;
   /** Stream offset of the message's message_accepted; absent in runs carried before it was kept. */
-  accepted_offset?: number;
+  accepted_offset?: StreamCursor | null;
 }
 
 export interface ApprovalEntry {

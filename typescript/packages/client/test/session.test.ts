@@ -37,14 +37,14 @@ test("it replays the session, then idles until a send wakes it", async (t) => {
   assert.deepEqual(state.messages.map((m) => [m.id, m.status]), [["m0", "done"]]);
   assert.equal(state.frames.length, history.length);
 
-  transport.submitReply = () => ({ turn_number: 2, turn_id: "turn-2", message_id: "m1", accepted_offset: 6, disposition: "opened" });
+  transport.submitReply = () => ({ turn_number: 2, turn_id: "turn-2", message_id: "m1", accepted_offset: "6", disposition: "opened" });
   transport.script(f.exchange("m1", "now", 2));
   const reply = await core.sendMessage("ask", { text: "again" });
 
   assert.equal(reply?.message_id, "m1");
   await until(() => state.messages.length === 2 && state.messages[1]!.status === "done");
   // The re-attach resumed where the stream left off rather than replaying from the start.
-  assert.deepEqual(transport.attaches, [0, 6]);
+  assert.deepEqual(transport.attaches, ["", "6"]);
 });
 
 test("a stream cut off mid-turn reconnects and does not repeat frames", async (t) => {
@@ -60,7 +60,7 @@ test("a stream cut off mid-turn reconnects and does not repeat frames", async (t
 
   core.start();
   await until(() => state.connection === "idle");
-  assert.deepEqual(transport.attaches, [0, 3]);
+  assert.deepEqual(transport.attaches, ["", "3"]);
   assert.equal(state.frames.length, 6);
   assert.deepEqual(state.messages[0]!.parts, [{ type: "reply_delta", text: "hi" }]);
 });
@@ -172,7 +172,7 @@ test("onFinish reports only this client's messages", async (t) => {
 
   core.start();
   await until(() => state.connection === "idle");
-  transport.submitReply = () => ({ turn_number: 2, turn_id: "turn-2", message_id: "mine", accepted_offset: 6, disposition: "opened" });
+  transport.submitReply = () => ({ turn_number: 2, turn_id: "turn-2", message_id: "mine", accepted_offset: "6", disposition: "opened" });
   transport.script(f.exchange("mine", "ours", 2));
   await core.sendMessage("ask", { text: "hi" });
   await until(() => finished.length === 1);
@@ -231,7 +231,7 @@ test("a subagent's approvals and callbacks are answered at the subagent's own wo
     [
       f.make("message_accepted", { handler: "ask", payload: {}, disposition: "opened" }, root),
       f.make("turn_started"),
-      f.make("subagent_message_sent", { ...sub, from_offset: 0 }, root),
+      f.make("subagent_message_sent", { ...sub, from_offset: null }, root),
       f.make("message_accepted", { handler: "ask", payload: {}, disposition: "opened" }, child),
       f.make("tool_approval_requested", { tool_id: "gate", tool_name: "rm", tool_input: {} }, child),
       f.make("callback_requested", { tool_id: "cb", tool_name: "photo", tool_input: {}, output_schema: {} }, child),
@@ -352,7 +352,7 @@ test("an exposed session is inspected as plain data from the global hook", async
     connection: "idle",
     error: null,
     rootAgentId: "root",
-    lastOffset: 7,
+    lastOffset: "7",
     frames: 7,
     pendingSends: 0,
     waitingApprovals: 1,

@@ -1,8 +1,8 @@
 import type * as Protocol from "../../../../../packages/client/src/protocol";
 
 export type UnixEpochSeconds = number;
-export type ResumeOffset = number | string;
-export type StreamOffset = ResumeOffset;
+export type ResumeOffset = string;
+export type StreamOffset = ResumeOffset | null;
 
 /**
  * One event's own offset in the log of the agent that published it. With the

@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator
+from dataclasses import dataclass
 from typing import Protocol
 
 from temporal_agent_kit.agent_protocol import AgentEvent
-from temporal_agent_kit.stream_context import StreamLocation
+from temporal_agent_kit.stream_context import StreamCursor, StreamLocation
 
 STREAM_MEMO = "agent_kit_stream"
 
@@ -17,14 +18,16 @@ class EventPublisher(Protocol):
 
 
 class StreamBackend(ABC):
-    location: StreamLocation | None = None
+    @property
+    @abstractmethod
+    def location(self) -> StreamLocation: ...
 
     @property
     @abstractmethod
     def publisher(self) -> EventPublisher: ...
 
     @abstractmethod
-    def accepted_offset(self) -> int | str: ...
+    def accepted_offset(self) -> StreamCursor | None: ...
 
     @property
     def failed(self) -> bool:
@@ -34,12 +37,11 @@ class StreamBackend(ABC):
         """Wait for events already published by this workflow."""
 
 
-class StreamItem(Protocol):
-    @property
-    def offset(self) -> int | str: ...
-
-    @property
-    def data(self) -> AgentEvent: ...
+@dataclass(frozen=True)
+class StreamItem:
+    data: AgentEvent
+    offset: int | str
+    resume_cursor: StreamCursor
 
 
 class StreamReadError(RuntimeError):
@@ -47,12 +49,17 @@ class StreamReadError(RuntimeError):
 
 
 class StreamReader(Protocol):
-    def validate_cursor(self, cursor: int | str) -> None: ...
+    @property
+    def location(self) -> StreamLocation: ...
 
-    async def get_offset(self) -> int | str: ...
+    def validate_cursor(self, cursor: StreamCursor | None) -> None: ...
 
-    async def is_caught_up(self, cursor: int | str, head: int | str) -> bool: ...
+    async def get_offset(self) -> StreamCursor | None: ...
+
+    async def is_caught_up(
+        self, cursor: StreamCursor | None, head: StreamCursor | None
+    ) -> bool: ...
 
     def subscribe(
-        self, *, from_offset: int | str = 0
+        self, *, from_offset: StreamCursor | None = None
     ) -> AsyncGenerator[StreamItem, None]: ...

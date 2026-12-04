@@ -18,12 +18,12 @@ from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
-from temporalio.contrib.workflow_streams import WorkflowStreamItem
+from temporal_agent_kit.stream_backend import StreamItem
+from temporal_agent_kit.stream_context import WorkflowStreamsCursor
 
 import temporal_agent_kit.stream_merge.cursor as cursor_mod
 from temporal_agent_kit.agent_client import AgentClient, AgentTurnTimeout
 from temporal_agent_kit.agent_protocol import (
-    TURN_EVENTS_TOPIC,
     AgentEvent,
     AgentEventType,
     AgentMessageReply,
@@ -178,11 +178,11 @@ class _FakeHandle:
     def subscribe(
         self,
         topics: Any = None,
-        from_offset: int = 0,
+        from_offset: WorkflowStreamsCursor | None = None,
         *,
         result_type: Any = None,
         poll_cooldown: Any = None,
-    ) -> AsyncIterator[WorkflowStreamItem[AgentEvent]]:
+    ) -> AsyncIterator[StreamItem]:
         events = self._events
         fail_after = self._fail_after
         live_tail = self._live_tail
@@ -190,19 +190,22 @@ class _FakeHandle:
         workflow_id = self._workflow_id
         drip = self._drip
 
-        async def gen() -> AsyncIterator[WorkflowStreamItem[AgentEvent]]:
+        async def gen() -> AsyncIterator[StreamItem]:
             # Finite backlog then StopAsyncIteration — unlike the live server stream, which would
             # block tailing. Finite streams make the merge's ordering deterministically testable.
             # The cursor closes this generator (its `aclose`) on unmount/teardown; record that via
             # GeneratorExit so a test can assert the merge released the subscription.
             try:
-                for n, offset in enumerate(range(from_offset, len(events))):
+                start = from_offset.from_offset if from_offset else 0
+                for n, offset in enumerate(range(start, len(events))):
                     if fail_after is not None and n >= fail_after:
                         raise RuntimeError("simulated stream read error (e.g. update cap)")
                     if drip is not None:
                         await asyncio.sleep(drip)
-                    yield WorkflowStreamItem(
-                        topic=TURN_EVENTS_TOPIC, data=events[offset], offset=offset
+                    yield StreamItem(
+                        data=events[offset],
+                        offset=offset,
+                        resume_cursor=WorkflowStreamsCursor(from_offset=offset + 1),
                     )
                 if live_tail:
                     # Block forever (until cancelled by aclose) — a live, idle workflow's poll.
@@ -280,10 +283,10 @@ async def _run_merge(
     )
     out: list[AgentEvent] = []
     with patch.object(cursor_mod, "EventStreamClient", fake):
-        async for ev, resume_offset in merge_stream(
+        async for ev, resume_offset, _ in merge_stream(
             client=None,
             root_workflow_id=root,
-            root_from_offset=root_from_offset,
+            root_from_offset=WorkflowStreamsCursor(from_offset=root_from_offset),
             skip_until_turn_id=skip_until_turn_id,
             select=select,
             should_stop=should_stop or _never_stop,
@@ -291,7 +294,7 @@ async def _run_merge(
         ):
             out.append(ev)
             if resume_offsets is not None:
-                resume_offsets.append(resume_offset)
+                resume_offsets.append(resume_offset.from_offset)
     return out
 
 
@@ -360,7 +363,9 @@ def test_open_gate_holds_child_until_message_sent_emitted():
     )
     # _ms stamps subagent_id = child[:6] ("C"); the mount carries it so a later give-up can label
     # the child even if it delivered no events of its own.
-    assert mount == MountChild(workflow_id="C", from_offset=7, subagent_id="C")
+    assert mount == MountChild(
+        workflow_id="C", from_offset=WorkflowStreamsCursor(from_offset=7), subagent_id="C"
+    )
     assert gates.ready(is_child=True, source_workflow_id="C", ev=child_ts)
 
 
@@ -1058,7 +1063,10 @@ async def test_closing_send_message_stream_early_closes_the_merge():
     )
     with patch.object(cursor_mod, "EventStreamClient", fake):
         stream = client._merged_turn(
-            reply, on_item=lambda item, _offset: item, timeout=None, stall_grace_seconds=5.0
+            reply,
+            on_record=lambda item, _cursor, _offset: item,
+            timeout=None,
+            stall_grace_seconds=5.0
         )
         await _first_then_close(stream)
         assert closes == ["P"]
@@ -1093,8 +1101,79 @@ async def test_send_message_timeout_closes_the_merge_and_yields_the_timeout():
         items = [
             item
             async for item in client._merged_turn(
-                reply, on_item=lambda item, _offset: item, timeout=0.2, stall_grace_seconds=5.0
+                reply,
+                on_record=lambda item, _cursor, _offset: item,
+                timeout=0.2,
+                stall_grace_seconds=5.0
             )
         ]
     assert isinstance(items[-1], AgentTurnTimeout)
     assert closes == ["P"]
+
+
+async def test_location_waits_for_initial_declaration(monkeypatch):
+    import temporal_agent_kit.event_stream as streams
+    from temporalio.client import WorkflowExecutionStatus, WorkflowQueryFailedError
+    from temporal_agent_kit.stream_context import StreamsLocation
+
+    location = StreamsLocation(store="memory", stream_id="events")
+    values = [None, None, "opening", location.model_dump()]
+    describe = AsyncMock(
+        side_effect=[
+            Mock(
+                run_id="run",
+                status=WorkflowExecutionStatus.RUNNING,
+                memo_value=AsyncMock(return_value=value),
+            )
+            for value in values
+        ]
+    )
+    client = Mock()
+    client.get_workflow_handle.return_value.describe = describe
+    legacy = AsyncMock(side_effect=WorkflowQueryFailedError("unknown query"))
+    monkeypatch.setattr(
+        streams.WorkflowStreamClient, "create", lambda *_: Mock(get_offset=legacy)
+    )
+    waits = AsyncMock()
+    monkeypatch.setattr(streams.asyncio, "sleep", waits)
+    assert await streams.stream_location(client, "agent") == (location, "run")
+    assert [call.args[0] for call in waits.await_args_list] == [0.1, 0.2, 0.4]
+    legacy.assert_awaited_once()
+
+
+async def test_opening_location_has_a_deadline(monkeypatch):
+    import temporal_agent_kit.event_stream as streams
+    from temporalio.client import WorkflowExecutionStatus
+    from temporal_agent_kit.stream_backend import StreamReadError
+
+    client = Mock()
+    client.get_workflow_handle.return_value.describe = AsyncMock(
+        return_value=Mock(
+            status=WorkflowExecutionStatus.RUNNING,
+            memo_value=AsyncMock(return_value="opening"),
+        )
+    )
+    monkeypatch.setattr(streams, "_OPEN_TIMEOUT", 0)
+    with pytest.raises(StreamReadError, match="Timed out"):
+        await streams.stream_location(client, "agent")
+
+
+def test_recorded_integer_cursors_decode_but_new_records_are_tagged():
+    from pydantic import TypeAdapter
+
+    event = _ms("P", 1, child="C", child_turn=1).model_dump()
+    event["event"]["from_offset"] = 4
+    parsed = AgentEvent.model_validate(event)
+    cursor = WorkflowStreamsCursor(from_offset=4)
+    assert parsed.event.from_offset == cursor
+    assert parsed.model_dump()["event"]["from_offset"] == cursor.model_dump()
+    reply = TypeAdapter(AgentMessageReply).validate_python(
+        {
+            "turn_number": 1,
+            "turn_id": "t",
+            "message_id": "m",
+            "disposition": "opened",
+            "accepted_offset": 4,
+        }
+    )
+    assert reply.accepted_offset == cursor

@@ -45,8 +45,8 @@ from temporalio.client import Client, WorkflowUpdateFailedError
 from temporalio.exceptions import ApplicationError
 from temporalio.service import RPCError, RPCStatusCode
 
+from temporal_agent_kit.stream_context import RecordedCursor
 from temporal_agent_kit.event_stream import EventStreamClient
-from temporal_agent_kit.event_stream import next_offset
 from temporal_agent_kit.agent_client import (
     MidTurnRejectedError,
     AgentClient,
@@ -81,7 +81,7 @@ class _TurnProgress(BaseModel):
     turn_id: str
     turn_number: int
     message_id: str
-    consumed_offset: int | str
+    consumed_offset: RecordedCursor
 
 
 class SubagentActivities:
@@ -205,7 +205,7 @@ class SubagentActivities:
         ):
             # Advance the resume offset for EVERY item seen (mutated in place so the background
             # heartbeat re-sends the latest), then act only on our turn's events.
-            progress.consumed_offset = next_offset(item.offset)
+            progress.consumed_offset = item.resume_cursor
             envelope: AgentEvent = item.data
             if envelope.turn_id != progress.turn_id:
                 continue

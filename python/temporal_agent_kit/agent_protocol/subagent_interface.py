@@ -13,7 +13,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from temporal_agent_kit.stream_context import TurnStreamContext
+from temporal_agent_kit.stream_context import RecordedCursor, TurnStreamContext
 
 # The registered name of the subagent-turn activity. Used by the activity's ``@activity.defn``
 # (in ``subagent_activities.py``) and by the in-workflow ``send_<function>`` subagent tool's
@@ -53,8 +53,8 @@ class RunSubagentTurnInput(BaseModel):
         description="The send_agent_message envelope 'payload': the JSON of the target "
         "handler's input model.",
     )
-    from_offset: int | str = Field(
-        default=0,
+    from_offset: RecordedCursor = Field(
+        default=None,
         description="Where to begin consuming the child's stream — the caller's last-known "
         "offset (the previous turn's returned consumed_offset). A PERFORMANCE HINT ONLY, never "
         "correctness-critical: the streamer filters to this turn's turn_id, so a stale (smaller) "
@@ -94,7 +94,7 @@ class SubagentTurnResult(BaseModel):
     turn_number: int = Field(
         description="The number of the turn the child actually ran."
     )
-    consumed_offset: int | str = Field(
+    consumed_offset: RecordedCursor = Field(
         description="The child stream position just past this turn's turn_end. The caller "
         "stores it and threads it back as the next turn's from_offset, so each turn streams "
         "from where the last one ended (cheap resume, no full-history replay)."

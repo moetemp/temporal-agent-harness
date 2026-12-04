@@ -18,6 +18,7 @@ from temporalio.contrib.workflow_streams import PollInput
 from temporalio.exceptions import ApplicationError
 from temporalio.service import RPCError, RPCStatusCode
 
+from temporal_agent_kit.stream_context import StreamsCursor
 from temporal_agent_kit.agent_client import (
     AgentClient,
     CallbackResultError,
@@ -231,12 +232,18 @@ class AgentServiceHandler:
             raise HandlerError(str(e), type=HandlerErrorType.BAD_REQUEST) from ApplicationError(
                 str(e), type=_MID_TURN_REJECTED, non_retryable=True
             )
+        if isinstance(reply.accepted_offset, StreamsCursor):
+            raise HandlerError(
+                "Nexus polling requires Workflow Streams", type=HandlerErrorType.BAD_REQUEST
+            )
         return SendMessageOutput(
             turn_number=reply.turn_number,
             turn_id=reply.turn_id,
             message_id=reply.message_id,
             disposition=reply.disposition.value,
-            stream_head_offset=reply.accepted_offset,
+            stream_head_offset=(
+                reply.accepted_offset.from_offset if reply.accepted_offset else 0
+            ),
         )
 
     @sync_operation

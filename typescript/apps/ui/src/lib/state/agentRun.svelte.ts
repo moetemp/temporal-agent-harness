@@ -216,13 +216,6 @@ export function frameKey(frame: AgentSseFrame): string {
   return `${frame.event}|${JSON.stringify(identityData)}`;
 }
 
-// Opaque offsets cannot be compared, so the active stream's order determines progress.
-function latestResumeOffset(current: ResumeOffset, next: ResumeOffset): ResumeOffset {
-  if (typeof next === "string") return next;
-  if (typeof current === "string") return current;
-  return Math.max(current, next);
-}
-
 /**
  * Exported for replayTimeline.test.mjs and turnNavigation.test.mjs, which assert on the
  * shipped rule rather than on a hand-copied twin of it.
@@ -315,7 +308,7 @@ export class AgentRunController {
   /** The session the address bar named at load that the session manager doesn't list, until a
    *  session opens or the reader dismisses it. */
   missingLinkedSession = $state<string | null>(null);
-  lastResumeOffset = $state<ResumeOffset>(0);
+  lastResumeOffset = $state<ResumeOffset>("");
   #streamVersion = 0;
   #connectionVersion = 0;
   #sendVersion = 0;
@@ -917,7 +910,7 @@ export class AgentRunController {
 
   #resumeOffsetForWorkflow(workflowId: string): ResumeOffset {
     if (workflowId === this.session?.workflow_id) return this.lastResumeOffset;
-    return this.#workflowResumeOffsets.get(workflowId) ?? 0;
+    return this.#workflowResumeOffsets.get(workflowId) ?? "";
   }
 
   #messageTargets(): MessageTarget[] {
@@ -1343,7 +1336,7 @@ export class AgentRunController {
       if (this.#isWorkflowClosed(session.workflow_id)) return;
       streaming = true;
       this.#streamInBackground(
-        this.attach(0),
+        this.attach(""),
         connectionVersion,
         "Failed to create agent session."
       );
@@ -1525,7 +1518,7 @@ export class AgentRunController {
     const isCurrentStream = (): boolean =>
       streamVersion === this.#streamVersion &&
       this.session?.workflow_id === session.workflow_id;
-    let offset = typeof fromOffset === "number" ? Math.max(0, fromOffset) : fromOffset;
+    let offset = fromOffset;
     let attempt = 0;
     try {
       while (isCurrentStream()) {
@@ -1633,7 +1626,7 @@ export class AgentRunController {
             await this.#waitForNewTurn(session.workflow_id, status?.current_turn, signal);
             if (signal.aborted) break;
             attempt = 0;
-            offset = latestResumeOffset(offset, this.lastResumeOffset);
+            offset = this.lastResumeOffset || offset;
             continue;
           }
         }
@@ -1645,7 +1638,7 @@ export class AgentRunController {
            having sent it. An offset past the end answers 200 and then hangs
            open forever, so inventing one trades a quiet console for a wedged
            one. */
-        offset = latestResumeOffset(offset, this.lastResumeOffset);
+        offset = this.lastResumeOffset || offset;
       }
     } catch (error) {
       if (!isAbortError(error)) throw error;
@@ -2175,7 +2168,7 @@ export class AgentRunController {
     for (const [workflowId, offset] of Object.entries(run?.record.offsets ?? {})) {
       this.#workflowResumeOffsets.set(
         workflowId,
-        latestResumeOffset(this.#workflowResumeOffsets.get(workflowId) ?? 0, offset)
+        String(offset)
       );
     }
     if (this.#persistedRun?.runKey === runKey) {
@@ -2304,7 +2297,7 @@ export class AgentRunController {
     this.#heldTarget = null;
     this.viewIndex = 0;
     this.following = true;
-    this.lastResumeOffset = 0;
+    this.lastResumeOffset = "";
   }
 
   /**
@@ -2336,25 +2329,18 @@ export class AgentRunController {
 
     if (
       "resume_offset" in frame.data &&
-      (typeof frame.data.resume_offset === "number" ||
-        typeof frame.data.resume_offset === "string")
+      frame.data.resume_offset != null
     ) {
       const resumeOffsetOwner =
         options.sourceWorkflowId ?? (isRootFrame ? publisherWorkflowId : undefined);
       if (resumeOffsetOwner) {
         this.#workflowResumeOffsets.set(
           resumeOffsetOwner,
-          latestResumeOffset(
-            this.#workflowResumeOffsets.get(resumeOffsetOwner) ?? 0,
-            frame.data.resume_offset
-          )
+          String(frame.data.resume_offset)
         );
       }
       if (isRootFrame) {
-        this.lastResumeOffset = latestResumeOffset(
-          this.lastResumeOffset,
-          frame.data.resume_offset
-        );
+        this.lastResumeOffset = String(frame.data.resume_offset);
       }
     }
     // Our own message's terminal is what clears `sending` — not the stream going idle. With a

@@ -2,7 +2,7 @@
 // that drives one turn on a child (Python's agent_protocol/subagent_interface.py).
 
 import { z } from "zod";
-import { messagePayload } from "./agent-interface.ts";
+import { RecordedCursor, messagePayload, type StreamCursor } from "./agent-interface.ts";
 import { TurnStreamContextSchema } from "../stream-context.ts";
 
 export const RUN_SUBAGENT_TURN_ACTIVITY = "run_subagent_turn";
@@ -13,7 +13,7 @@ export const RunSubagentTurnInputSchema = z.object({
   child_workflow_id: z.string(),
   type: z.string(),
   payload: messagePayload,
-  from_offset: z.number().int().default(0),
+  from_offset: RecordedCursor.default(null),
   handle: z.string(),
   agent_key: z.string(),
   parent_stream_context: TurnStreamContextSchema,
@@ -24,5 +24,5 @@ export interface SubagentTurnResult {
   output: Record<string, unknown>;
   turn_id: string;
   turn_number: number;
-  consumed_offset: number;
+  consumed_offset: StreamCursor | null;
 }

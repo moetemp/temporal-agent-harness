@@ -518,6 +518,13 @@ export interface SteeringEnqueued {
    */
   text: string;
 }
+export interface StreamsCursor {
+  transport: "streams";
+  /**
+   * @pattern ^(?:[0-9a-f]{2})+$
+   */
+  after_offset: string;
+}
 /**
  * This agent dispatched one message (a turn) to a subagent it is driving.
  */
@@ -546,7 +553,7 @@ export interface SubagentMessageSent {
   /**
    * The offset in the SUBAGENT's OWN stream at which this turn's events begin (the child stream position the parent resumes consumption from for this turn). A client merging the parent + subagent streams positions the child cursor here the first time it mounts the child — so a merge that starts mid-session (resuming at a parent turn that is not the child's first) skips the child's pre-resume history, whose own message_sent markers are not on the merged stream and could otherwise never be ordered. Unrelated address space from the parent stream's offsets.
    */
-  from_offset: number | string;
+  from_offset: (WorkflowStreamsCursor | StreamsCursor) | null;
 }
 /**
  * This agent received a subagent's reply for one turn it dispatched.
@@ -894,6 +901,13 @@ export interface TurnEnded {
  */
 export interface TurnStarted {
   type: "turn_started";
+}
+export interface WorkflowStreamsCursor {
+  transport: "workflow_streams";
+  /**
+   * @minimum 0
+   */
+  from_offset: number;
 }
 
 /** Every payload an `AgentEvent` can carry, discriminated by `type`. */

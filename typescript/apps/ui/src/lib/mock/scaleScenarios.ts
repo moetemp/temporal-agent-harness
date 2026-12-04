@@ -1533,7 +1533,7 @@ function logsWorst(): MockScenario {
     const scope = { agent_id: id, turn_id: `${id}-turn-001`, message_id: `${id}-msg-1` };
     frames.push(
       frame("subagent_started", { type: "subagent_started", ...at(1), ...by, ...ids }),
-      frame("subagent_message_sent", { type: "subagent_message_sent", ...at(1), ...by, ...ids, handler: "research", subagent_turn: 1, from_offset: 0 }),
+      frame("subagent_message_sent", { type: "subagent_message_sent", ...at(1), ...by, ...ids, handler: "research", subagent_turn: 1, from_offset: null }),
       frame("message_accepted", { type: "message_accepted", ...at(1), ...scope, handler: "research", payload: { text: `Level ${d}` }, disposition: "opened" }),
       frame("turn_started", { type: "turn_started", ...at(1), ...scope })
     );
@@ -1629,7 +1629,7 @@ function subagentScenario(data: string): MockScenario {
     const ids = { subagent_id: id, agent_key: spec.key, workflow_id };
     frames.push(frame("subagent_started", { type: "subagent_started", ...parent(), ...by, ...ids }));
     if (spec.fate === "never-started") return;
-    frames.push(frame("subagent_message_sent", { type: "subagent_message_sent", ...parent(), ...by, ...ids, handler: "research", subagent_turn: 1, from_offset: 0 }));
+    frames.push(frame("subagent_message_sent", { type: "subagent_message_sent", ...parent(), ...by, ...ids, handler: "research", subagent_turn: 1, from_offset: null }));
     const unavailable = spec.fate.startsWith("unavailable") || spec.fate === "late";
     if (!unavailable) {
       const turn = childTurn(id, spec.key, spec.fate);
@@ -1740,7 +1740,7 @@ function run100k(settled = false): MockScenario {
       const scope = (id: string) => ({ agent_id: id, turn_id: `${id}-turn-001`, message_id: `${id}-msg-1` });
       const ids = (id: string, agent_key: string) => ({ subagent_id: id, agent_key, workflow_id: `wf-${id}` });
       frames.push(frame("subagent_started", { type: "subagent_started", ...at(), ...ids(child, "research") }));
-      frames.push(frame("subagent_message_sent", { type: "subagent_message_sent", ...at(), ...ids(child, "research"), handler: "research", subagent_turn: 1, from_offset: 0 }));
+      frames.push(frame("subagent_message_sent", { type: "subagent_message_sent", ...at(), ...ids(child, "research"), handler: "research", subagent_turn: 1, from_offset: null }));
       frames.push(frame("turn_started", { type: "turn_started", ...at(), ...scope(child) }));
       rounds(n, 4, scope(child));
       frames.push(frame("subagent_started", { type: "subagent_started", ...at(), ...scope(child), ...ids(grandchild, "fare_checker") }));

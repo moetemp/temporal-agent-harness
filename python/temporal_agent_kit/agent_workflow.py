@@ -124,7 +124,7 @@ from temporal_agent_kit.stream_backend import EventPublisher, StreamBackend
 # TurnStreamContext (the activity-side stream-publishing carrier this runner builds + consumes)
 # lives in its own leaf module so the sandbox-safe activity contracts in agent_protocol can embed
 # it without a circular import back through this module.
-from temporal_agent_kit.stream_context import TurnStreamContext
+from temporal_agent_kit.stream_context import RecordedCursor, TurnStreamContext
 from temporal_agent_kit.steering import ClaimedSteering, SteeringMessage
 
 # ParamSpec/return-type vars for the tool decorators. They let each be typed as an
@@ -1473,7 +1473,7 @@ class _SubagentInstance:
     handle: str
     workflow_id: str
     agent_key: str
-    last_consumed_offset: int | str = 0
+    last_consumed_offset: RecordedCursor = None
     # FIFO gate: tickets handed out in call order; the holder whose ticket == _serving runs.
     _next_ticket: int = 0
     _serving: int = 0
@@ -1578,8 +1578,9 @@ class _WorkflowStatus:
     def current_turn(self) -> int:
         return self._current_turn
 
-    @property
-    def current_stream_context(self) -> TurnStreamContext | None:
+    def stream_context(
+        self, stream: StreamBackend, message_id: str | None
+    ) -> TurnStreamContext | None:
         """Stream-publishing carrier for the in-flight turn, or ``None`` if idle.
 
         Distinct from :attr:`current_turn`, which is the monotonic counter
@@ -1592,6 +1593,8 @@ class _WorkflowStatus:
             turn_id=self._current_turn_id,
             turn_number=self._current_turn,
             agent_id=self._agent_id,
+            message_id=message_id,
+            stream_location=stream.location,
         )
 
     @property
@@ -3014,15 +3017,7 @@ class AgentWorkflowRunner:
         every plugin already snapshots this carrier from inside the handler it is running for, so
         it picks up the right message by construction.
         """
-        ctx = self._status.current_stream_context
-        if ctx is None:
-            return None
-        return ctx.model_copy(
-            update={
-                "message_id": _CURRENT_MESSAGE_ID.get(),
-                "stream_location": self._stream.location,
-            }
-        )
+        return self._status.stream_context(self._stream, _CURRENT_MESSAGE_ID.get())
 
     def _handle_close(self) -> None:
         self._close(CloseReason.REQUESTED)
@@ -3071,7 +3066,8 @@ class AgentWorkflowRunner:
         await self._stream.flush()
         while not self._closed:
             await self._wait_for_work()
-            await self._stream.flush()
+            if self._stream.failed:
+                await self._stream.flush()
             if self._closed:
                 break
             # Joins first: they belong to the turn that is already open, and draining them
@@ -3172,7 +3168,6 @@ class AgentWorkflowRunner:
         turn_id, turn_number = admitted.turn_id, admitted.turn_number
         _CURRENT_MESSAGE_ID.set(admitted.message_id)
         self._pub(turn_id, turn_number, MessageHandlerStart())
-        await self._stream.flush()
         try:
             result = await self._dispatch_turn(agent, admitted, joined=joined)
         except Exception as e:  # noqa: BLE001 — surface ANY failure, keep the agent alive
@@ -3396,7 +3391,6 @@ class AgentWorkflowRunner:
                     type="NoActiveTurn",
                     non_retryable=True,
                 )
-            await self._stream.flush()
             try:
                 result = await workflow.execute_activity(
                     RUN_SUBAGENT_TURN_ACTIVITY,

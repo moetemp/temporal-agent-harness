@@ -143,8 +143,8 @@ describe("the reload snapshot", () => {
 
     await waitFor("the stored frames", () => controller.frames.length === 3);
     await waitFor("the stream", () => attachedFrom.length === 1);
-    assert.equal(attachedFrom[0], offsets.at(-1));
-    assert.equal(controller.lastResumeOffset, offsets.at(-1));
+    assert.equal(attachedFrom[0], String(offsets.at(-1)));
+    assert.equal(controller.lastResumeOffset, String(offsets.at(-1)));
     await waitFor("the stream to go idle", () => !controller.connecting);
     assert.equal(controller.connectingSince, null);
   });

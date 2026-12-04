@@ -110,6 +110,7 @@ py_library(
     deps = [
         ":event_stream",
         ":stream_backend",
+        ":stream_context",
         "//python/temporal_agent_kit/agent_protocol:__init__",
         "//python/temporal_agent_kit/stream_merge:__init__",
         "//python/temporal_agent_kit/stream_merge:cursor",
@@ -178,6 +179,7 @@ py_library(
         ":agent_client",
         ":agent_workflow",
         ":event_stream",
+        ":stream_context",
         "//python/temporal_agent_kit/agent_protocol:__init__",
         "@pypi//pydantic",
         "@pypi//temporalio",
@@ -207,6 +209,7 @@ py_library(
         ":stream_context",
         ":streams",
         "//python/temporal_agent_kit/agent_protocol:__init__",
+        "@pypi//pydantic",
         "@pypi//temporalio",
     ],
 )
@@ -242,6 +245,7 @@ py_library(
     visibility = ["//python:__subpackages__"],
     deps = [
         ":stream_backend",
+        ":stream_context",
         "//python/temporal_agent_kit/agent_protocol:__init__",
         "@pypi//temporalio",
     ],

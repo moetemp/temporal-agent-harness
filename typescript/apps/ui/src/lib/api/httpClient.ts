@@ -216,10 +216,11 @@ export class HttpAgentApi implements AgentApi {
 
   async *attach(
     sessionId: WorkflowId,
-    fromOffset: ResumeOffset = 0,
+    fromOffset: ResumeOffset = "",
     signal?: AbortSignal
   ): AsyncIterable<AgentSseFrame> {
-    const query = new URLSearchParams({ session_id: sessionId, from_offset: String(fromOffset) });
+    const query = new URLSearchParams({ session_id: sessionId });
+    if (fromOffset) query.set("from_offset", fromOffset);
     const response = await fetch(
       apiPath(`attach?${query}`),
       { signal }
