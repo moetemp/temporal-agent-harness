@@ -322,7 +322,8 @@ async def test_a_runaway_script_is_stopped_and_replays_without_running_again(cli
     patch_ids = [
         json.loads(marker.details["patch-data"].payloads[0].data)["id"]
         for event in history.events
-        if (marker := event.marker_recorded_event_attributes).marker_name == "core_patch"
+        if (marker := event.marker_recorded_event_attributes).marker_name
+        == "core_patch"
     ]
     timeout_prefix = "temporal-agent-kit/code-mode/timed-out/"
     assert sum(key.startswith(timeout_prefix) for key in patch_ids) == 1
